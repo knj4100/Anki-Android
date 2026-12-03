@@ -1,0 +1,52 @@
+/* 縦書き組版（カード表示エリア内）用のスタイル。
+   色はカード側のテーマ（通常／ナイトモード）に追随させるため背景・文字色は指定しない。 */
+@font-face {
+  font-family: "Zen Kaku Gothic New";
+  src: url("file:///android_asset/vertical_reader/ZenKakuGothicNew.ttf") format("truetype");
+  font-weight: 400;
+}
+/* 上下余白 32px / 左右余白 24px（既定の組版設定） */
+#vr-back {
+  height: 100vh;
+  padding: 32px 24px;
+  box-sizing: border-box;
+  font-family: "Zen Kaku Gothic New", "Noto Sans JP", "Shippori Mincho", sans-serif;
+}
+#vr-flow {
+  height: 100%;
+  overflow-x: auto;
+}
+#vr-flow.vertical {
+  direction: rtl;
+}
+#vr-flow.vertical #vr-content {
+  display: flex;
+  justify-content: flex-end;
+  width: max-content;
+  min-width: 100%;
+  direction: ltr;
+  height: 100%;
+}
+#vr-fallback {
+  font-size: 18px;
+  line-height: 2.0;
+  letter-spacing: 0.5px;
+  line-break: strict;
+  white-space: pre-wrap;
+}
+#vr-flow.vertical #vr-fallback:not(.vr-visually-hidden) {
+  writing-mode: vertical-rl;
+  height: 100%;
+}
+.vr-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  user-select: none;
+}
+#vr-stone svg {
+  display: block;
+}
