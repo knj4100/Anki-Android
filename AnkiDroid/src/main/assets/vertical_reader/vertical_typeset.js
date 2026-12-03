@@ -716,6 +716,7 @@
 
     function enterEpub() {
       teardown();
+      epubShownIndex = -1;
       epubStash = document.createElement('div');
       epubStash.id = 'vr-epub-stash';
       epubStash.hidden = true;
@@ -726,6 +727,11 @@
 
     function exitEpub() {
       if (epub) epub.active = false;
+      epubShownIndex = -1;
+      if (epubIndicatorTimer) {
+        clearTimeout(epubIndicatorTimer);
+        epubIndicatorTimer = null;
+      }
       teardown();
       while (qa.firstChild) qa.removeChild(qa.firstChild);
       if (epubStash) {
@@ -747,49 +753,95 @@
       feedEpubParagraph();
     }
 
-    function updateEpubNav() {
+    // ---- EPUB：段落位置の一時表示 ---------------------------------------
+    // 下部ナビ（常駐UI）は廃したため、段落が切り替わった時だけ
+    // 「n / 総数」を薄く表示して自動で消す。表示先のビューが作り直
+    // されることがあるので、表示のたびに要素を用意し直す。
+    var epubShownIndex = -1;
+    var epubIndicatorTimer = null;
+    function showEpubIndicator() {
       if (!view || !epub) return;
-      view.back.classList.add('vr-epub');
-      var nav = view.back.querySelector('.vr-epub-nav');
-      if (!nav) {
-        nav = document.createElement('div');
-        nav.className = 'vr-epub-nav';
-        var prev = document.createElement('button');
-        prev.type = 'button';
-        prev.className = 'vr-epub-prev';
-        prev.textContent = '前へ';
-        prev.addEventListener('click', function () { epubGoTo(epub.index - 1); });
-        var label = document.createElement('span');
-        label.className = 'vr-epub-nav-label';
-        var title = document.createElement('span');
-        title.className = 'vr-epub-nav-title';
-        var next = document.createElement('button');
-        next.type = 'button';
-        next.className = 'vr-epub-next';
-        next.textContent = '次へ';
-        next.addEventListener('click', function () { epubGoTo(epub.index + 1); });
-        var close = document.createElement('button');
-        close.type = 'button';
-        close.className = 'vr-epub-close';
-        close.textContent = '閉じる';
-        close.addEventListener('click', function () {
-          exitEpub();
-          epubNotify('close');
-        });
-        nav.appendChild(prev);
-        nav.appendChild(label);
-        nav.appendChild(title);
-        nav.appendChild(next);
-        nav.appendChild(close);
-        view.back.appendChild(nav);
+      var ind = view.back.querySelector('.vr-epub-indicator');
+      if (!ind) {
+        ind = document.createElement('div');
+        ind.className = 'vr-epub-indicator';
+        view.back.appendChild(ind);
       }
-      nav.querySelector('.vr-epub-nav-label').textContent =
-        (epub.index + 1) + ' / ' + epub.paragraphs.length;
-      nav.querySelector('.vr-epub-nav-title').textContent = epub.title || '';
-      nav.querySelector('.vr-epub-prev').disabled = epub.index <= 0;
-      nav.querySelector('.vr-epub-next').disabled =
-        epub.index >= epub.paragraphs.length - 1;
+      ind.textContent = (epub.index + 1) + ' / ' + epub.paragraphs.length;
+      ind.classList.add('vr-show');
+      if (epubIndicatorTimer) clearTimeout(epubIndicatorTimer);
+      epubIndicatorTimer = setTimeout(function () {
+        ind.classList.remove('vr-show');
+      }, 1100);
     }
+
+    // ---- EPUB：スワイプによる段落移動 -----------------------------------
+    // 判定の考え方はカード側の A3（__vrScrollDirection）と同じで、
+    // 「その方向へもうスクロールできない位置」から始まったスワイプ
+    // だけを段落移動に使う。スクロール途中のスワイプは従来どおり
+    // スクロールになる（タッチ開始時点のスクロール位置で判定する）。
+    // - 縦書き: 読み進める方向は pos（=-scrollLeft）が増える方向で、
+    //   指を右へ動かす操作に対応する。末尾（pos = max）で右スワイプ
+    //   → 次の段落／先頭（pos = 0）で左スワイプ → 前の段落。
+    //   （A3 が末尾で右スワイプをジェスチャーとして通すのと同じ向き）
+    // - 横書き: 末尾（下端）で上スワイプ → 次の段落／先頭（上端）で
+    //   下スワイプ → 前の段落。
+    // - 段落が1画面に収まりスクロール不要な場合は両端にいることに
+    //   なるので、スワイプの方向だけで移動が決まる。
+    // EPUB 中はネイティブ側のジェスチャーがゲートされているため、
+    // 段落移動はこのタッチ監視（JS 側）で完結させる。
+    var EPUB_SWIPE_MIN = 48; // px
+    var epubTouch = null;
+
+    function epubScrollSnapshot() {
+      if (!view) return null;
+      var flow = view.flow;
+      if (VERTICAL) {
+        return { pos: -flow.scrollLeft, max: flow.scrollWidth - flow.clientWidth };
+      }
+      return { pos: flow.scrollTop, max: flow.scrollHeight - flow.clientHeight };
+    }
+
+    function onEpubTouchStart(e) {
+      epubTouch = null;
+      if (!epub || !epub.active || !view) return;
+      if (!e.touches || e.touches.length !== 1) return;
+      var t = e.touches[0];
+      if (!t.target || !view.flow.contains(t.target)) return;
+      var snap = epubScrollSnapshot();
+      if (!snap) return;
+      epubTouch = { x: t.pageX, y: t.pageY, pos: snap.pos, max: snap.max };
+    }
+
+    function onEpubTouchEnd(e) {
+      var start = epubTouch;
+      epubTouch = null;
+      if (!start || !epub || !epub.active) return;
+      var t = e.changedTouches && e.changedTouches[0];
+      if (!t) return;
+      var dx = t.pageX - start.x;
+      var dy = t.pageY - start.y;
+      var eps = 1;
+      if (VERTICAL) {
+        if (Math.abs(dx) < EPUB_SWIPE_MIN || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+        if (dx > 0 && start.pos >= start.max - eps) {
+          epubGoTo(epub.index + 1);
+        } else if (dx < 0 && start.pos <= eps) {
+          epubGoTo(epub.index - 1);
+        }
+      } else {
+        if (Math.abs(dy) < EPUB_SWIPE_MIN || Math.abs(dy) < Math.abs(dx) * 1.5) return;
+        if (dy < 0 && start.pos >= start.max - eps) {
+          epubGoTo(epub.index + 1);
+        } else if (dy > 0 && start.pos <= eps) {
+          epubGoTo(epub.index - 1);
+        }
+      }
+    }
+
+    qa.addEventListener('touchstart', onEpubTouchStart, { passive: true });
+    qa.addEventListener('touchend', onEpubTouchEnd, { passive: true });
+    qa.addEventListener('touchcancel', function () { epubTouch = null; }, { passive: true });
 
     function check() {
       try {
@@ -868,7 +920,11 @@
       signature = sig;
       settledPlain = false;
       setBlocks(view, groups, blockRubies);
-      if (epub && epub.active) updateEpubNav();
+      if (epub && epub.active && epub.index !== epubShownIndex) {
+        // 段落が切り替わった時だけ、位置を一時表示する（常駐UIなし）
+        epubShownIndex = epub.index;
+        showEpubIndicator();
+      }
       renderView(view);
     }
 

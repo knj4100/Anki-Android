@@ -188,36 +188,26 @@ html.vr-active #qa {
   white-space: nowrap;
 }
 
-/* EPUB モード：ビューの下部に段落ナビ（前へ／次へ／閉じる）を置く */
-#vr-back.vr-epub {
-  display: flex;
-  flex-direction: column;
-}
-#vr-back.vr-epub #vr-flow {
-  flex: 1 1 auto;
-  height: auto;
-  min-height: 0;
-}
-.vr-epub-nav {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-top: 10px;
-}
-.vr-epub-nav button {
-  font-size: 14px;
-  padding: 8px 14px;
-}
-.vr-epub-nav-label {
+/* EPUB モード：常駐UIは置かない。段落位置は、段落が切り替わった
+   時だけ画面下部に薄く表示して自動で消す（JS が .vr-show を付け外し
+   する）。表示領域は組版ビュー全体を使う。 */
+.vr-epub-indicator {
+  position: fixed;
+  left: 50%;
+  bottom: 10%;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
   font-size: 13px;
-  opacity: 0.75;
+  line-height: 1;
+  padding: 7px 14px;
+  border-radius: 999px;
   white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 250ms ease;
+  z-index: 5;
 }
-.vr-epub-nav-title {
-  flex: 1 1 auto;
-  font-size: 13px;
-  opacity: 0.75;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.vr-epub-indicator.vr-show {
+  opacity: 1;
 }
