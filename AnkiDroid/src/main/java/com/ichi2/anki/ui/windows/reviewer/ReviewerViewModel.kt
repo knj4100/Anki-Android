@@ -789,6 +789,9 @@ class ReviewerViewModel(
                     ViewerAction.BROWSE -> emitBrowseDestination()
                     ViewerAction.PLAY_MEDIA -> replayMedia()
                     ViewerAction.FLAG_MENU -> {}
+                    // フォーク独自機能：組版設定ダイアログは ReviewerFragment が
+                    // メニュークリックを横取りして開くため、ここでは何もしない
+                    ViewerAction.TYPESET_SETTINGS -> {}
                 }
             }
         }

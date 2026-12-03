@@ -73,6 +73,7 @@ object VerticalTypeset {
         val lineHeightScale: Float = 2.0f,
         val paddingY: Int = 32,
         val paddingX: Int = 24,
+        val dividesByWords: Boolean = false,
     )
 
     const val KEY_MODE = "verticalTypesetMode"
@@ -82,6 +83,7 @@ object VerticalTypeset {
     const val KEY_LINE_HEIGHT = "verticalTypesetLineHeight"
     const val KEY_PADDING_Y = "verticalTypesetPaddingY"
     const val KEY_PADDING_X = "verticalTypesetPaddingX"
+    const val KEY_DIVIDES_BY_WORDS = "verticalTypesetDivideByWords"
 
     /** v2 までの ON/OFF 設定。KEY_MODE 未設定のときの移行元として読む。 */
     private const val LEGACY_KEY_ENABLED = "verticalTypesetEnabled"
@@ -110,8 +112,41 @@ object VerticalTypeset {
             lineHeightScale = prefs.getString(KEY_LINE_HEIGHT, null)?.toFloatOrNull()?.coerceIn(1.2f, 3.0f) ?: 2.0f,
             paddingY = prefs.getInt(KEY_PADDING_Y, 32).coerceIn(0, 64),
             paddingX = prefs.getInt(KEY_PADDING_X, 24).coerceIn(0, 48),
+            dividesByWords = prefs.getBoolean(KEY_DIVIDES_BY_WORDS, false),
         )
     }
+
+    /** 設定一式を保存する（設定画面・学習中メニューの共通の保存先）。 */
+    fun saveSettings(
+        context: Context,
+        settings: Settings,
+    ) {
+        context.sharedPrefs().edit {
+            putString(KEY_MODE, settings.mode.prefValue)
+            putString(KEY_FONT, settings.font.prefValue)
+            putInt(KEY_FONT_SIZE, settings.fontSize.coerceIn(12, 32))
+            putString(KEY_LETTER_SPACING, settings.letterSpacing.coerceIn(0f, 5f).toString())
+            putString(KEY_LINE_HEIGHT, settings.lineHeightScale.coerceIn(1.2f, 3.0f).toString())
+            putInt(KEY_PADDING_Y, settings.paddingY.coerceIn(0, 64))
+            putInt(KEY_PADDING_X, settings.paddingX.coerceIn(0, 48))
+            putBoolean(KEY_DIVIDES_BY_WORDS, settings.dividesByWords)
+            putBoolean(LEGACY_KEY_ENABLED, settings.mode != Mode.OFF)
+        }
+    }
+
+    /** スクリプトへ渡す設定 JSON（差し込み時と学習中の再適用で共用）。 */
+    fun configJson(settings: Settings): String =
+        JSONObject().apply {
+            put("mode", settings.mode.prefValue)
+            put("fontFamilyName", settings.font.familyName)
+            put("fontFamily", settings.font.cssStack)
+            put("fontSize", settings.fontSize)
+            put("letterSpacing", settings.letterSpacing.toDouble())
+            put("lineHeightScale", settings.lineHeightScale.toDouble())
+            put("paddingY", settings.paddingY)
+            put("paddingX", settings.paddingX)
+            put("dividesByWords", settings.dividesByWords)
+        }.toString()
 
     fun isEnabled(context: Context): Boolean = settings(context).mode != Mode.OFF
 
@@ -141,13 +176,17 @@ object VerticalTypeset {
     /**
      * カードHTMLに組版用のスタイル・設定・スクリプトを差し込む。
      * 差し込みに失敗した場合は元のHTMLをそのまま返す（通常表示にフォールバック）。
+     *
+     * @param includeWhenOff モードが OFF でも差し込む（新レビュアー用：学習中の
+     * メニューから ON に切り替えるため、スクリプト側のフックだけは常駐させる）
      */
     fun injectHtml(
         context: Context,
         html: String,
+        includeWhenOff: Boolean = false,
     ): String {
         val current = settings(context)
-        if (current.mode == Mode.OFF) return html
+        if (current.mode == Mode.OFF && !includeWhenOff) return html
         val snippet =
             try {
                 buildSnippet(context, current)
@@ -167,17 +206,7 @@ object VerticalTypeset {
         settings: Settings,
     ): String {
         val css = context.assets.open("$ASSET_DIR/vertical_typeset.css").convertToString()
-        val config =
-            JSONObject().apply {
-                put("mode", settings.mode.prefValue)
-                put("fontFamilyName", settings.font.familyName)
-                put("fontFamily", settings.font.cssStack)
-                put("fontSize", settings.fontSize)
-                put("letterSpacing", settings.letterSpacing.toDouble())
-                put("lineHeightScale", settings.lineHeightScale.toDouble())
-                put("paddingY", settings.paddingY)
-                put("paddingX", settings.paddingX)
-            }
+        val config = configJson(settings)
         return buildString {
             append("<style>\n")
             append(css)

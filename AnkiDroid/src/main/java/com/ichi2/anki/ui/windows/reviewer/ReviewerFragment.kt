@@ -15,9 +15,13 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.RadioGroup
+import android.widget.SeekBar
+import android.widget.TextView
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.ActionMenuView
+import androidx.appcompat.widget.SwitchCompat
 import androidx.compose.runtime.getValue
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
@@ -92,6 +96,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import timber.log.Timber
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -136,14 +141,12 @@ class ReviewerFragment :
                 extraJsAssets = listOf("scripts/ankidroid-reviewer.js", "scripts/type-answer.js"),
                 nightMode = Themes.isNightTheme,
             )
-        // 組版表示（フォーク独自機能）が有効なときは、シェルHTMLに組版用スクリプトを
-        // 差し込む。スクリプト側が #qa の内容差し替えを監視して組み直す。
+        // 組版表示（フォーク独自機能）：シェルHTMLに組版用スクリプトを差し込む。
+        // スクリプト側が #qa の内容差し替えを監視して組み直す。
         // 対象外のカード（画像・音声等）はスクリプト側で通常表示のままにされる。
-        return if (VerticalTypeset.isEnabled(requireContext())) {
-            VerticalTypeset.injectHtml(requireContext(), html)
-        } else {
-            html
-        }
+        // モードが OFF のときも差し込んでおく：学習中のメニューから ON へ
+        // 切り替える際に、スクリプト側の再適用フックが必要になるため。
+        return VerticalTypeset.injectHtml(requireContext(), html, includeWhenOff = true)
     }
 
     override fun onStart() {
@@ -363,10 +366,126 @@ class ReviewerFragment :
 
     override fun onMenuItemClick(item: MenuItem): Boolean {
         Timber.v("ReviewerFragment::onMenuItemClick %s", item)
+        // 組版設定（フォーク独自機能）はダイアログを開くため、ここで横取りする
+        if (item.itemId == R.id.action_typeset_settings) {
+            showTypesetSettingsDialog()
+            return true
+        }
         if (item.hasSubMenu()) return false
         val action = ViewerAction.fromId(item.itemId)
         viewModel.executeAction(action)
         return true
+    }
+
+    /**
+     * 組版設定ダイアログ（フォーク独自機能）。
+     * 変更はその場で SharedPreferences（設定画面と同一キー）へ保存され、
+     * スクリプト側の再適用フック経由で表示中のカードへ即時反映される。
+     */
+    private fun showTypesetSettingsDialog() {
+        val context = requireContext()
+        val view = layoutInflater.inflate(R.layout.dialog_typeset_settings, null)
+        val modeGroup = view.findViewById<RadioGroup>(R.id.typeset_mode_group)
+        val fontGroup = view.findViewById<RadioGroup>(R.id.typeset_font_group)
+        val fontSizeSeek = view.findViewById<SeekBar>(R.id.typeset_font_size_seek)
+        val fontSizeValue = view.findViewById<TextView>(R.id.typeset_font_size_value)
+        val letterSpacingSeek = view.findViewById<SeekBar>(R.id.typeset_letter_spacing_seek)
+        val letterSpacingValue = view.findViewById<TextView>(R.id.typeset_letter_spacing_value)
+        val lineHeightSeek = view.findViewById<SeekBar>(R.id.typeset_line_height_seek)
+        val lineHeightValue = view.findViewById<TextView>(R.id.typeset_line_height_value)
+        val paddingYSeek = view.findViewById<SeekBar>(R.id.typeset_padding_y_seek)
+        val paddingYValue = view.findViewById<TextView>(R.id.typeset_padding_y_value)
+        val paddingXSeek = view.findViewById<SeekBar>(R.id.typeset_padding_x_seek)
+        val paddingXValue = view.findViewById<TextView>(R.id.typeset_padding_x_value)
+        val dividesSwitch = view.findViewById<SwitchCompat>(R.id.typeset_divides_switch)
+
+        val current = VerticalTypeset.settings(context)
+        modeGroup.check(
+            when (current.mode) {
+                VerticalTypeset.Mode.VERTICAL -> R.id.typeset_mode_vertical
+                VerticalTypeset.Mode.HORIZONTAL -> R.id.typeset_mode_horizontal
+                VerticalTypeset.Mode.OFF -> R.id.typeset_mode_off
+            },
+        )
+        fontGroup.check(
+            when (current.font) {
+                VerticalTypeset.Font.ZENKAKU -> R.id.typeset_font_zenkaku
+                VerticalTypeset.Font.NOTO -> R.id.typeset_font_noto
+                VerticalTypeset.Font.SHIPPORI -> R.id.typeset_font_shippori
+            },
+        )
+        fontSizeSeek.progress = current.fontSize - 12
+        letterSpacingSeek.progress = (current.letterSpacing * 10).roundToInt()
+        lineHeightSeek.progress = (current.lineHeightScale * 10).roundToInt() - 12
+        paddingYSeek.progress = current.paddingY
+        paddingXSeek.progress = current.paddingX
+        dividesSwitch.isChecked = current.dividesByWords
+
+        fun readSettings(): VerticalTypeset.Settings =
+            VerticalTypeset.Settings(
+                mode =
+                    when (modeGroup.checkedRadioButtonId) {
+                        R.id.typeset_mode_horizontal -> VerticalTypeset.Mode.HORIZONTAL
+                        R.id.typeset_mode_off -> VerticalTypeset.Mode.OFF
+                        else -> VerticalTypeset.Mode.VERTICAL
+                    },
+                font =
+                    when (fontGroup.checkedRadioButtonId) {
+                        R.id.typeset_font_noto -> VerticalTypeset.Font.NOTO
+                        R.id.typeset_font_shippori -> VerticalTypeset.Font.SHIPPORI
+                        else -> VerticalTypeset.Font.ZENKAKU
+                    },
+                fontSize = fontSizeSeek.progress + 12,
+                letterSpacing = letterSpacingSeek.progress / 10f,
+                lineHeightScale = (lineHeightSeek.progress + 12) / 10f,
+                paddingY = paddingYSeek.progress,
+                paddingX = paddingXSeek.progress,
+                dividesByWords = dividesSwitch.isChecked,
+            )
+
+        fun refreshValues() {
+            val s = readSettings()
+            fontSizeValue.text = s.fontSize.toString()
+            letterSpacingValue.text = String.format(Locale.ROOT, "%.1f", s.letterSpacing)
+            lineHeightValue.text = String.format(Locale.ROOT, "%.1f", s.lineHeightScale)
+            paddingYValue.text = s.paddingY.toString()
+            paddingXValue.text = s.paddingX.toString()
+        }
+
+        fun apply() {
+            val newSettings = readSettings()
+            VerticalTypeset.saveSettings(context, newSettings)
+            val json = VerticalTypeset.configJson(newSettings)
+            webViewLayout.evaluateJavascript("window.__vrApplyConfig && window.__vrApplyConfig($json)")
+            refreshValues()
+        }
+
+        val seekListener =
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean,
+                ) {
+                    if (fromUser) apply()
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            }
+        listOf(fontSizeSeek, letterSpacingSeek, lineHeightSeek, paddingYSeek, paddingXSeek)
+            .forEach { it.setOnSeekBarChangeListener(seekListener) }
+        modeGroup.setOnCheckedChangeListener { _, _ -> apply() }
+        fontGroup.setOnCheckedChangeListener { _, _ -> apply() }
+        dividesSwitch.setOnCheckedChangeListener { _, _ -> apply() }
+        refreshValues()
+
+        AlertDialog.Builder(context)
+            .setTitle(R.string.vertical_typeset_dialog_title)
+            .setView(view)
+            .setPositiveButton(CommonString.dialog_ok) { _, _ -> }
+            .show()
     }
 
     @NeedsTest("Whiteboard takes priority on shake events")

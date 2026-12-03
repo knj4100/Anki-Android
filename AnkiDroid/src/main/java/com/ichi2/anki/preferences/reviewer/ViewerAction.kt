@@ -53,6 +53,9 @@ enum class ViewerAction(
     DELETE(R.id.action_delete, CommonR.drawable.ic_delete_white, MENU_ONLY),
     TOGGLE_WHITEBOARD(R.id.action_toggle_whiteboard, R.drawable.ic_enable_whiteboard, MENU_ONLY),
 
+    // Fork-only: typeset settings dialog in the new study screen
+    TYPESET_SETTINGS(R.id.action_typeset_settings, drawableRes = null, MENU_ONLY),
+
     // Disabled
     BROWSE(R.id.action_browse, R.drawable.ic_flashcard_black, DISABLED),
     STATISTICS(R.id.action_statistics, R.drawable.ic_bar_chart_black, DISABLED),
@@ -241,6 +244,7 @@ enum class ViewerAction(
             BURY_MENU,
             SUSPEND_MENU,
             FLAG_MENU,
+            TYPESET_SETTINGS,
             -> emptyList()
         }
 
@@ -268,6 +272,7 @@ enum class ViewerAction(
                 TAG -> getString(CommonString.menu_edit_tags)
                 RESET_PROGRESS -> getString(CommonString.card_editor_reset_card)
                 TOGGLE_AUTO_ADVANCE -> getString(CommonString.toggle_auto_advance)
+                TYPESET_SETTINGS -> getString(R.string.vertical_typeset_dialog_title)
                 RECORD_VOICE -> getString(CommonString.record_voice)
                 PLAY_MEDIA -> getString(CommonString.replay_media)
                 USER_ACTION_1 -> getString(CommonString.user_action_1)

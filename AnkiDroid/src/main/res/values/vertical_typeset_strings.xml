@@ -18,6 +18,10 @@
     <string name="vertical_typeset_pref_padding_y">余白・上下（px）</string>
     <string name="vertical_typeset_pref_padding_x">余白・左右（px）</string>
 
+    <!-- 学習中メニュー（新レビュアー）の組版設定ダイアログ -->
+    <string name="vertical_typeset_dialog_title">組版設定</string>
+    <string name="vertical_typeset_dialog_divides_by_words">単語の途中で改行する</string>
+
     <string-array name="vertical_typeset_mode_entries">
         <item>@string/vertical_typeset_mode_vertical</item>
         <item>@string/vertical_typeset_mode_horizontal</item>
