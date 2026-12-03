@@ -35,6 +35,28 @@ object EpubReader {
         val chapterPaths: List<String> = emptyList(),
         /** EPUB 内の画像パス -> data URI。本文中の画像配置用。 */
         val images: Map<String, String> = emptyMap(),
+        /** 著者（dc:creator の先頭）。なければ空文字。 */
+        val creator: String = "",
+        /** 目次（nav / NCX）の項目。 */
+        val toc: List<TocEntry> = emptyList(),
+        /** 表紙画像の data URI。なければ null。 */
+        val coverDataUri: String? = null,
+        /**
+         * 本ごとの組版の向き指定（"vertical" / "horizontal"）。
+         * spine の page-progression-direction 由来（rtl→縦書き）。
+         * 指定が無ければ null（全体設定に従う）。
+         */
+        val direction: String? = null,
+        /** 書籍 CSS（外部スタイルシートの本文、マニフェスト順）。 */
+        val stylesheets: List<String> = emptyList(),
+    )
+
+    data class TocEntry(
+        val label: String,
+        /** 対象章のインデックス（[Book.chapters] 基準）。特定できなければ -1。 */
+        val chapterIndex: Int,
+        /** リンク先のフラグメント（# の後ろ）。なければ空文字。 */
+        val fragment: String,
     )
 
     /** DRM で保護された EPUB。 */
@@ -163,15 +185,35 @@ object EpubReader {
                 ?.let { unescapeXml(it.trim()) }
                 .orEmpty()
 
-        // manifest: id -> (href, media-type)
+        // manifest: id -> (href, media-type)。properties は別に控える
+        // （nav 文書と表紙画像の特定に使う）。
         val manifest = mutableMapOf<String, Pair<String, String>>()
+        val manifestProperties = mutableMapOf<String, String>()
         Regex("""<item\b[^>]*>""").findAll(opf).forEach { match ->
             val tag = match.value
             val id = attr(tag, "id") ?: return@forEach
             val href = attr(tag, "href") ?: return@forEach
             val mediaType = attr(tag, "media-type") ?: ""
             manifest[id] = href to mediaType
+            manifestProperties[id] = attr(tag, "properties") ?: ""
         }
+
+        val creator =
+            Regex("""<dc:creator[^>]*>(.*?)</dc:creator>""", RegexOption.DOT_MATCHES_ALL)
+                .find(opf)
+                ?.groupValues
+                ?.get(1)
+                ?.let { unescapeXml(it.trim()) }
+                .orEmpty()
+
+        // spine の属性（向き指定と NCX の参照）
+        val spineTag = Regex("""<spine\b[^>]*>""").find(opf)?.value ?: ""
+        val direction =
+            when (attr(spineTag, "page-progression-direction")) {
+                "rtl" -> "vertical"
+                "ltr" -> "horizontal"
+                else -> null
+            }
 
         // spine: 表示順の idref（linear="no" は読み流しの対象外）
         val chapters = mutableListOf<String>()
@@ -203,13 +245,129 @@ object EpubReader {
             val mediaType = mediaTypeByPath[path] ?: mediaTypeForExtension(path) ?: return@forEach
             images[path] = "data:$mediaType;base64," + Base64.encodeToString(data, Base64.NO_WRAP)
         }
+
+        // 書籍 CSS（スクリプト側の簡易解釈へ渡す）
+        val stylesheets =
+            manifest.values
+                .filter { (_, mediaType) -> mediaType == "text/css" }
+                .mapNotNull { (href, _) ->
+                    entries[resolvePath(opfDir, percentDecode(href.substringBefore('#')))]
+                }
+
+        // 表紙：EPUB 3 は properties の cover-image、EPUB 2 は
+        // <meta name="cover"> が指す manifest 項目。
+        val coverItemId =
+            manifest.keys.firstOrNull { id ->
+                manifestProperties[id]?.split(Regex("\\s+"))?.contains("cover-image") == true
+            }
+        val coverMetaId =
+            Regex("""<meta\b[^>]*\bname="cover"[^>]*\bcontent="([^"]+)"""").find(opf)?.groupValues?.get(1)
+                ?: Regex("""<meta\b[^>]*\bcontent="([^"]+)"[^>]*\bname="cover"""").find(opf)?.groupValues?.get(1)
+        val coverPath =
+            (coverItemId?.let { manifest[it] } ?: coverMetaId?.let { manifest[it] })
+                ?.let { (href, _) -> resolvePath(opfDir, percentDecode(href.substringBefore('#'))) }
+        val coverDataUri = coverPath?.let { images[it] }
+
+        val toc = parseToc(manifest, manifestProperties, entries, opfDir, chapterPaths, spineTag)
+
         return Book(
             bookId = bookId,
             title = title,
             chapters = chapters,
             chapterPaths = chapterPaths,
             images = images,
+            creator = creator,
+            toc = toc,
+            coverDataUri = coverDataUri,
+            direction = direction,
+            stylesheets = stylesheets,
         )
+    }
+
+    /**
+     * 目次を取り出す。EPUB 3 は nav 文書の toc ナビゲーション、
+     * EPUB 2 は spine の toc 属性が指す NCX の navMap を読む。
+     * 章インデックスは [chapterPaths] と突き合わせて解決する
+     * （spine に無いファイルへのリンクは -1 になる）。
+     */
+    private fun parseToc(
+        manifest: Map<String, Pair<String, String>>,
+        manifestProperties: Map<String, String>,
+        entries: Map<String, String>,
+        opfDir: String,
+        chapterPaths: List<String>,
+        spineTag: String,
+    ): List<TocEntry> {
+        fun resolveChapter(
+            fromDir: String,
+            href: String,
+        ): Pair<Int, String> {
+            val pathPart = href.substringBefore('#')
+            val fragment = href.substringAfter('#', "")
+            val chapterIndex =
+                if (pathPart.isEmpty()) {
+                    -1
+                } else {
+                    chapterPaths.indexOf(resolvePath(fromDir, percentDecode(pathPart)))
+                }
+            return chapterIndex to fragment
+        }
+
+        // EPUB 3: nav 文書
+        val navId =
+            manifest.keys.firstOrNull { id ->
+                manifestProperties[id]?.split(Regex("\\s+"))?.contains("nav") == true
+            }
+        val navHref = navId?.let { manifest[it]?.first }
+        if (navHref != null) {
+            val navPath = resolvePath(opfDir, percentDecode(navHref.substringBefore('#')))
+            val navText = entries[navPath]
+            if (navText != null) {
+                val navDir = navPath.substringBeforeLast('/', "")
+                val tocPos = navText.indexOf("epub:type=\"toc\"")
+                val scope = if (tocPos >= 0) navText.substring(tocPos) else navText
+                val result = mutableListOf<TocEntry>()
+                Regex("""<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
+                    .findAll(scope)
+                    .forEach { match ->
+                        val label =
+                            unescapeXml(match.groupValues[2].replace(Regex("<[^>]+>"), ""))
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                        if (label.isEmpty()) return@forEach
+                        val (chapterIndex, fragment) = resolveChapter(navDir, match.groupValues[1])
+                        result.add(TocEntry(label, chapterIndex, fragment))
+                    }
+                if (result.isNotEmpty()) return result
+            }
+        }
+
+        // EPUB 2: NCX（navMap の範囲だけを、ラベルとリンク先の出現順で対応づける）
+        val ncxId = attr(spineTag, "toc") ?: return emptyList()
+        val ncxHref = manifest[ncxId]?.first ?: return emptyList()
+        val ncxPath = resolvePath(opfDir, percentDecode(ncxHref.substringBefore('#')))
+        val ncxText = entries[ncxPath] ?: return emptyList()
+        val navMapPos = ncxText.indexOf("<navMap")
+        val scope = if (navMapPos >= 0) ncxText.substring(navMapPos) else ncxText
+        val ncxDir = ncxPath.substringBeforeLast('/', "")
+        val labels =
+            Regex("""<text>(.*?)</text>""", RegexOption.DOT_MATCHES_ALL)
+                .findAll(scope)
+                .map { unescapeXml(it.groupValues[1]).replace(Regex("\\s+"), " ").trim() }
+                .toList()
+        val srcs =
+            Regex("""<content\b[^>]*src="([^"]+)"""")
+                .findAll(scope)
+                .map { it.groupValues[1] }
+                .toList()
+        val result = mutableListOf<TocEntry>()
+        labels.forEachIndexed { i, label ->
+            val src = srcs.getOrNull(i) ?: return@forEachIndexed
+            if (label.isEmpty()) return@forEachIndexed
+            val (chapterIndex, fragment) = resolveChapter(ncxDir, src)
+            result.add(TocEntry(label, chapterIndex, fragment))
+        }
+        return result
     }
 
     /** ZIP からテキスト系エントリだけを読み出す（バイナリは読み飛ばす）。 */
@@ -223,6 +381,8 @@ object EpubReader {
                     name == "META-INF/container.xml" ||
                         name == "META-INF/encryption.xml" ||
                         name.endsWith(".opf", ignoreCase = true) ||
+                        name.endsWith(".css", ignoreCase = true) ||
+                        name.endsWith(".ncx", ignoreCase = true) ||
                         name.endsWith(".xhtml", ignoreCase = true) ||
                         name.endsWith(".html", ignoreCase = true) ||
                         name.endsWith(".htm", ignoreCase = true) ||
