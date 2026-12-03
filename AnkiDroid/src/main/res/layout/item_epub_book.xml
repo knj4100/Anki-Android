@@ -18,10 +18,11 @@
 
     <ImageView
         android:id="@+id/epub_book_icon"
-        android:layout_width="24dp"
-        android:layout_height="24dp"
+        android:layout_width="36dp"
+        android:layout_height="48dp"
         android:layout_marginEnd="16dp"
         android:contentDescription="@string/vertical_typeset_epub_kind"
+        android:scaleType="center_inside"
         android:src="@drawable/ic_manual_black_24dp" />
 
     <LinearLayout

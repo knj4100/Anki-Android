@@ -794,6 +794,7 @@ class ReviewerViewModel(
                     ViewerAction.TYPESET_SETTINGS -> {}
                     // フォーク独自機能：EPUB も同様に ReviewerFragment が横取りする
                     ViewerAction.EPUB_OPEN -> {}
+                    ViewerAction.EPUB_TOC -> {}
                 }
             }
         }

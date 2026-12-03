@@ -35,6 +35,7 @@
     <item type="id" name="action_statistics"/>
     <item type="id" name="action_typeset_settings"/>
     <item type="id" name="action_epub_open"/>
+    <item type="id" name="action_epub_toc"/>
 
     <item type="id" name="user_action_1"/>
     <item type="id" name="user_action_2"/>

@@ -5,6 +5,7 @@ package com.ichi2.anki.verticalreader
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.core.content.edit
 import com.ichi2.anki.common.preferences.sharedPrefs
 import java.io.ByteArrayOutputStream
@@ -23,6 +24,8 @@ object EpubLibrary {
         val bookId: String,
         /** 表示名（dc:title。なければ元のファイル名）。 */
         val title: String,
+        /** 著者（dc:creator）。なければ空文字。 */
+        val creator: String = "",
         /** インポート元のファイル名。 */
         val fileName: String,
         /** 保存済みの読書位置（段落インデックス、0始まり）。 */
@@ -33,6 +36,7 @@ object EpubLibrary {
 
     private const val DIR_NAME = "epub_library"
     private const val KEY_TITLE_PREFIX = "epubLibraryTitle:"
+    private const val KEY_CREATOR_PREFIX = "epubLibraryCreator:"
     private const val KEY_FILE_NAME_PREFIX = "epubLibraryFileName:"
     private const val KEY_IMPORTED_AT_PREFIX = "epubLibraryImportedAt:"
     private const val MAX_IMPORT_BYTES = 300L * 1024 * 1024
@@ -43,6 +47,12 @@ object EpubLibrary {
         context: Context,
         bookId: String,
     ): File = File(booksDir(context), "$bookId.epub")
+
+    /** 表紙画像の保存先（インポート時に EPUB から取り出して置く）。 */
+    fun coverFileFor(
+        context: Context,
+        bookId: String,
+    ): File = File(booksDir(context), "$bookId.cover")
 
     /** ライブラリにある本を、最近インポートした順に返す。 */
     fun listBooks(context: Context): List<LibraryBook> {
@@ -61,6 +71,7 @@ object EpubLibrary {
                     LibraryBook(
                         bookId = bookId,
                         title = prefs.getString(KEY_TITLE_PREFIX + bookId, null) ?: file.name,
+                        creator = prefs.getString(KEY_CREATOR_PREFIX + bookId, null) ?: "",
                         fileName = prefs.getString(KEY_FILE_NAME_PREFIX + bookId, null) ?: file.name,
                         position = EpubReader.savedPosition(context, bookId),
                         paragraphCount = EpubReader.paragraphCount(context, bookId),
@@ -106,12 +117,26 @@ object EpubLibrary {
         val title = book.title.ifBlank { fileName }
         context.sharedPrefs().edit {
             putString(KEY_TITLE_PREFIX + book.bookId, title)
+            putString(KEY_CREATOR_PREFIX + book.bookId, book.creator)
             putString(KEY_FILE_NAME_PREFIX + book.bookId, fileName)
             putLong(KEY_IMPORTED_AT_PREFIX + book.bookId, System.currentTimeMillis())
+        }
+        // 表紙はサムネイル用にファイルとして取り出しておく
+        // （data URI のまま SharedPreferences には入れない）
+        val coverDataUri = book.coverDataUri
+        if (coverDataUri != null) {
+            runCatching {
+                val base64 = coverDataUri.substringAfter(',', "")
+                if (base64.isNotEmpty()) {
+                    coverFileFor(context, book.bookId)
+                        .writeBytes(Base64.decode(base64, Base64.DEFAULT))
+                }
+            }
         }
         return LibraryBook(
             bookId = book.bookId,
             title = title,
+            creator = book.creator,
             fileName = fileName,
             position = EpubReader.savedPosition(context, book.bookId),
             paragraphCount = EpubReader.paragraphCount(context, book.bookId),
@@ -124,8 +149,10 @@ object EpubLibrary {
         bookId: String,
     ) {
         fileFor(context, bookId).delete()
+        coverFileFor(context, bookId).delete()
         context.sharedPrefs().edit {
             remove(KEY_TITLE_PREFIX + bookId)
+            remove(KEY_CREATOR_PREFIX + bookId)
             remove(KEY_FILE_NAME_PREFIX + bookId)
             remove(KEY_IMPORTED_AT_PREFIX + bookId)
         }

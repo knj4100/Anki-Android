@@ -2,8 +2,11 @@
 
 package com.ichi2.anki.verticalreader
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.widget.ImageView
 import androidx.recyclerview.widget.RecyclerView
 import com.ichi2.anki.R
 import com.ichi2.anki.databinding.ItemEpubBookBinding
@@ -54,10 +57,32 @@ class EpubBookAdapter(
         val binding = holder.binding
         binding.epubBookTitle.text = book.title
         binding.epubBookDetail.text = detailText(binding, book)
+        bindCover(binding, book)
         binding.epubBookLayout.setOnClickListener { onBookSelected(book) }
         binding.epubBookLayout.setOnLongClickListener {
             onBookContextRequested(book)
             true
+        }
+    }
+
+    /** 表紙があればサムネイル、無ければ本のアイコンを出す。 */
+    private fun bindCover(
+        binding: ItemEpubBookBinding,
+        book: EpubLibrary.LibraryBook,
+    ) {
+        val coverFile = EpubLibrary.coverFileFor(binding.root.context, book.bookId)
+        val bitmap =
+            if (coverFile.exists()) {
+                runCatching { decodeSampledBitmap(coverFile.path, COVER_THUMB_PX) }.getOrNull()
+            } else {
+                null
+            }
+        if (bitmap != null) {
+            binding.epubBookIcon.scaleType = ImageView.ScaleType.CENTER_CROP
+            binding.epubBookIcon.setImageBitmap(bitmap)
+        } else {
+            binding.epubBookIcon.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            binding.epubBookIcon.setImageResource(R.drawable.ic_manual_black_24dp)
         }
     }
 
@@ -67,12 +92,18 @@ class EpubBookAdapter(
     ): String {
         val context = binding.root.context
         val total = book.paragraphCount
-        return when {
-            total != null ->
-                context.getString(R.string.vertical_typeset_epub_position, book.position + 1, total)
-            book.position > 0 ->
-                context.getString(R.string.vertical_typeset_epub_position_no_total, book.position + 1)
-            else -> context.getString(R.string.vertical_typeset_epub_kind)
+        val positionText =
+            when {
+                total != null ->
+                    context.getString(R.string.vertical_typeset_epub_position, book.position + 1, total)
+                book.position > 0 ->
+                    context.getString(R.string.vertical_typeset_epub_position_no_total, book.position + 1)
+                else -> context.getString(R.string.vertical_typeset_epub_kind)
+            }
+        return if (book.creator.isNotBlank()) {
+            "${book.creator} ・ $positionText"
+        } else {
+            positionText
         }
     }
 
@@ -87,5 +118,22 @@ class EpubBookAdapter(
     private companion object {
         const val VIEW_TYPE_HEADER = 0
         const val VIEW_TYPE_BOOK = 1
+        const val COVER_THUMB_PX = 160
+
+        /** 表紙ファイルをサムネイル用に間引いて読み込む。 */
+        fun decodeSampledBitmap(
+            path: String,
+            reqSize: Int,
+        ): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > reqSize || bounds.outHeight / sample > reqSize) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            return BitmapFactory.decodeFile(path, options)
+        }
     }
 }

@@ -59,6 +59,9 @@ enum class ViewerAction(
     // Fork-only: open an EPUB inside the new study screen
     EPUB_OPEN(R.id.action_epub_open, drawableRes = null, MENU_ONLY),
 
+    // Fork-only: table of contents of the EPUB being read
+    EPUB_TOC(R.id.action_epub_toc, drawableRes = null, MENU_ONLY),
+
     // Disabled
     BROWSE(R.id.action_browse, R.drawable.ic_flashcard_black, DISABLED),
     STATISTICS(R.id.action_statistics, R.drawable.ic_bar_chart_black, DISABLED),
@@ -249,6 +252,7 @@ enum class ViewerAction(
             FLAG_MENU,
             TYPESET_SETTINGS,
             EPUB_OPEN,
+            EPUB_TOC,
             -> emptyList()
         }
 
@@ -278,6 +282,7 @@ enum class ViewerAction(
                 TOGGLE_AUTO_ADVANCE -> getString(CommonString.toggle_auto_advance)
                 TYPESET_SETTINGS -> getString(R.string.vertical_typeset_dialog_title)
                 EPUB_OPEN -> getString(R.string.vertical_typeset_epub_open)
+                EPUB_TOC -> getString(R.string.vertical_typeset_epub_toc)
                 RECORD_VOICE -> getString(CommonString.record_voice)
                 PLAY_MEDIA -> getString(CommonString.replay_media)
                 USER_ACTION_1 -> getString(CommonString.user_action_1)

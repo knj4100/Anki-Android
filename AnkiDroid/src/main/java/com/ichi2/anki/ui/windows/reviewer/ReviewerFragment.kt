@@ -101,6 +101,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import timber.log.Timber
 import java.util.Locale
@@ -438,6 +439,11 @@ class ReviewerFragment :
             showTypesetSettingsDialog()
             return true
         }
+        // EPUB の目次（フォーク独自機能）もここで横取りする
+        if (item.itemId == R.id.action_epub_toc) {
+            showEpubTocDialog()
+            return true
+        }
         // EPUB 表示中は、カードに対する操作（編集・保留など）を通さない
         if (epubBook != null) {
             showSnackbar(getString(R.string.vertical_typeset_epub_mode_notice))
@@ -639,9 +645,33 @@ class ReviewerFragment :
         // 復習UI（回答ボタン）を隠して読書モードにする
         binding.answerArea.isVisible = false
         val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
-        // スクリプト側へは「章（+章ファイルのパス）→ 画像 → 開始」の順に渡す
-        // （画像参照は章ファイルを起点に解決される。スクリプト側の
-        // __vrEpubAddChapter が新しい本の先頭で画像マップをリセットする）
+        // スクリプト側へは「CSS → 目次 → 章（+章ファイルのパス）→ 画像
+        // → 開始」の順に渡す（画像参照は章ファイルを起点に解決される。
+        // スクリプト側の __vrEpubAddChapter が新しい本の先頭で画像
+        // マップをリセットする）
+        // 書籍 CSS は本ごとに最低1回送る（無ければ空文字。スクリプト側は
+        // 最初の呼び出しで前書籍のルールを破棄する）
+        if (book.stylesheets.isEmpty()) {
+            webViewLayout.evaluateJavascript("window.__vrEpubAddCss && window.__vrEpubAddCss('')")
+        } else {
+            book.stylesheets.forEach { css ->
+                val quoted = JSONObject.quote(css)
+                webViewLayout.evaluateJavascript(
+                    "window.__vrEpubAddCss && window.__vrEpubAddCss($quoted)",
+                )
+            }
+        }
+        val tocJson = JSONArray()
+        book.toc.forEach { entry ->
+            tocJson.put(
+                JSONObject()
+                    .put("title", entry.label)
+                    .put("chapter", entry.chapterIndex)
+                    .put("fragment", entry.fragment),
+            )
+        }
+        val quotedToc = JSONObject.quote(tocJson.toString())
+        webViewLayout.evaluateJavascript("window.__vrEpubAddToc && window.__vrEpubAddToc($quotedToc)")
         book.chapters.forEachIndexed { index, chapter ->
             val quoted = JSONObject.quote(chapter)
             val base = JSONObject.quote(book.chapterPaths.getOrElse(index) { "" })
@@ -660,8 +690,31 @@ class ReviewerFragment :
             JSONObject()
                 .put("title", book.title)
                 .put("startIndex", startIndex)
-                .toString()
-        webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart($payload)")
+        // 表紙と本ごとの向き指定があれば一緒に渡す
+        book.coverDataUri?.let { payload.put("cover", it) }
+        book.direction?.let { payload.put("direction", it) }
+        webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart(${payload.toString()})")
+    }
+
+    /** EPUB の目次ダイアログ（フォーク独自機能）。章を選ぶとその章へ跳ぶ。 */
+    private fun showEpubTocDialog() {
+        val book = epubBook
+        if (book == null || book.toc.isEmpty()) {
+            showSnackbar(getString(R.string.vertical_typeset_epub_toc_empty))
+            return
+        }
+        val labels = book.toc.map { it.label }.toTypedArray()
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.vertical_typeset_epub_toc)
+            .setItems(labels) { _, which ->
+                val entry = book.toc[which]
+                val fragment = JSONObject.quote(entry.fragment)
+                webViewLayout.evaluateJavascript(
+                    "window.__vrEpubGoToChapter && " +
+                        "window.__vrEpubGoToChapter(${entry.chapterIndex}, $fragment)",
+                )
+            }
+            .show()
     }
 
     /** スクリプト側（段落ナビ・自己回復）からの vrepub: 通知を受ける。 */
