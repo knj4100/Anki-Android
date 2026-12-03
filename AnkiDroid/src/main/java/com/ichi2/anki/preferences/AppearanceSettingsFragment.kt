@@ -4,9 +4,11 @@ package com.ichi2.anki.preferences
 
 import android.content.ActivityNotFoundException
 import android.os.Build
+import android.text.InputType
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
+import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.SwitchPreferenceCompat
@@ -97,6 +99,22 @@ class AppearanceSettingsFragment : SettingsFragment() {
 
         setupThemePreferences()
         setupNewStudyScreenSettings()
+        setupVerticalTypesetSettings()
+    }
+
+    /**
+     * 組版表示（フォーク独自機能）の設定。値の保存は通常の設定フレームワークに任せ、
+     * ここでは小数入力が必要な2項目の入力種別だけを指定する。
+     * キーは [com.ichi2.anki.verticalreader.VerticalTypeset] の定数と一致させること。
+     */
+    private fun setupVerticalTypesetSettings() {
+        for (key in listOf("verticalTypesetLetterSpacing", "verticalTypesetLineHeight")) {
+            requirePreference<EditTextPreference>(key).setOnBindEditTextListener { editText ->
+                editText.inputType =
+                    InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                editText.setSelection(editText.text.length)
+            }
+        }
     }
 
     private fun updateRemoveBackgroundVisibility() {

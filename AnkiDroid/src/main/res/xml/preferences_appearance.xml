@@ -125,6 +125,56 @@
             app:allowDividerBelow="false"/>
     </PreferenceCategory>
 
+    <!-- 組版表示（フォーク独自機能）：stone-engine.js によるカード本文の組版設定。
+         キーは VerticalTypeset の定数と一致させること -->
+    <PreferenceCategory android:title="@string/vertical_typeset_pref_category">
+        <ListPreference
+            android:defaultValue="vertical"
+            android:entries="@array/vertical_typeset_mode_entries"
+            android:entryValues="@array/vertical_typeset_mode_values"
+            android:key="verticalTypesetMode"
+            android:title="@string/vertical_typeset_pref_mode"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:defaultValue="zenkaku"
+            android:entries="@array/vertical_typeset_font_entries"
+            android:entryValues="@array/vertical_typeset_font_values"
+            android:key="verticalTypesetFont"
+            android:title="@string/vertical_typeset_pref_font"
+            app:useSimpleSummaryProvider="true" />
+        <SeekBarPreference
+            android:defaultValue="18"
+            android:key="verticalTypesetFontSize"
+            android:max="32"
+            android:title="@string/vertical_typeset_pref_font_size"
+            app:min="12"
+            app:showSeekBarValue="true" />
+        <EditTextPreference
+            android:defaultValue="0.5"
+            android:key="verticalTypesetLetterSpacing"
+            android:title="@string/vertical_typeset_pref_letter_spacing"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference
+            android:defaultValue="2.0"
+            android:key="verticalTypesetLineHeight"
+            android:title="@string/vertical_typeset_pref_line_height"
+            app:useSimpleSummaryProvider="true" />
+        <SeekBarPreference
+            android:defaultValue="32"
+            android:key="verticalTypesetPaddingY"
+            android:max="64"
+            android:title="@string/vertical_typeset_pref_padding_y"
+            app:min="0"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:defaultValue="24"
+            android:key="verticalTypesetPaddingX"
+            android:max="48"
+            android:title="@string/vertical_typeset_pref_padding_x"
+            app:min="0"
+            app:showSeekBarValue="true" />
+    </PreferenceCategory>
+
     <com.ichi2.preferences.RelatedSettingsPreference
         app:relatedTitles="@string/accessibility"
         app:relatedFragments="com.ichi2.anki.preferences.AccessibilitySettingsFragment"
