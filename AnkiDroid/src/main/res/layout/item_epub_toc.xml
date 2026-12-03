@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- フォーク独自機能：EPUB 目次画面の1行分。インデント（階層）と
+     現在位置のハイライトは EpubTocAdapter が実行時に設定する。 -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/epub_toc_label"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="?attr/selectableItemBackground"
+    android:gravity="center_vertical"
+    android:minHeight="48dp"
+    android:paddingHorizontal="16dp"
+    android:paddingVertical="10dp"
+    android:textSize="15sp" />

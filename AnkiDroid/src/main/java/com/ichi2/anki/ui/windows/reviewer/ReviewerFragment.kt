@@ -41,6 +41,7 @@ import androidx.fragment.app.commit
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.ichi2.anki.CollectionManager
 import com.ichi2.anki.CommonString
 import com.ichi2.anki.DispatchKeyEventListener
@@ -155,6 +156,15 @@ class ReviewerFragment :
     /** 読み込みの世代。キャンセルされた読み込みの結果を捨てるために使う。 */
     private var epubLoadGeneration = 0
 
+    /** 目次画面を表示中かどうか（戻る操作の分岐に使う）。 */
+    private var epubTocShown = false
+
+    /** JS から通知される、今読んでいる段落に対応する目次項目の位置。-1 は「対応する項目なし」。 */
+    private var epubCurrentTocIndex = -1
+
+    /** 目次画面のアダプタ（開いている間だけ保持する）。 */
+    private var epubTocAdapter: EpubTocAdapter? = null
+
     private val epubPicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) loadEpub(uri)
@@ -228,9 +238,13 @@ class ReviewerFragment :
         }
 
         binding.backButton.setOnClickListener {
-            // EPUB 表示中は EPUB を閉じる（デッキリストから開いた場合は
-            // closeEpub が画面ごと閉じて一覧へ戻す）
-            if (epubBook != null) {
+            // 目次画面を開いている間は、戻る操作は目次画面を閉じるだけ
+            // （読書位置は変えない）
+            if (epubTocShown) {
+                hideEpubTocScreen()
+            } else if (epubBook != null) {
+                // EPUB 表示中は EPUB を閉じる（デッキリストから開いた場合は
+                // closeEpub が画面ごと閉じて一覧へ戻す）
                 closeEpub()
             } else if (epubLoading) {
                 cancelEpubLoading()
@@ -244,7 +258,9 @@ class ReviewerFragment :
             viewLifecycleOwner,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (epubBook != null) {
+                    if (epubTocShown) {
+                        hideEpubTocScreen()
+                    } else if (epubBook != null) {
                         closeEpub()
                     } else if (epubLoading) {
                         cancelEpubLoading()
@@ -255,6 +271,10 @@ class ReviewerFragment :
                 }
             },
         )
+
+        // 目次画面（フォーク独自機能）：一覧のレイアウトと閉じるボタン
+        binding.epubTocList.layoutManager = LinearLayoutManager(requireContext())
+        binding.epubTocClose.setOnClickListener { hideEpubTocScreen() }
 
         setupBindings()
         setupImmersiveMode()
@@ -462,7 +482,7 @@ class ReviewerFragment :
         }
         // EPUB の目次（フォーク独自機能）もここで横取りする
         if (item.itemId == R.id.action_epub_toc) {
-            showEpubTocDialog()
+            showEpubTocScreen()
             return true
         }
         // EPUB 表示中・読み込み中は、カードに対する操作（編集・保留など）を通さない
@@ -751,6 +771,8 @@ class ReviewerFragment :
     ) {
         epubBook = book
         epubFromDeckList = fromDeckList
+        // 新しい本では現在位置の目次項目は未確定（JS の開始通知で入る）
+        epubCurrentTocIndex = -1
         // 読み込み中表示には実際の書名を出す（解析が済んだ時点で分かる）
         if (epubLoading && book.title.isNotBlank()) {
             binding.epubLoadingTitle.text = book.title
@@ -813,30 +835,60 @@ class ReviewerFragment :
         webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart(${payload.toString()})")
     }
 
-    /** EPUB の目次ダイアログ（フォーク独自機能）。章を選ぶとその章へ跳ぶ。 */
-    private fun showEpubTocDialog() {
+    /**
+     * EPUB の目次画面（フォーク独自機能）。旧・目次ダイアログの置き換えで、
+     * レビュアー画面いっぱいの専用画面として開く。
+     * 章の行をタップすると、その章へ移動して目次画面が閉じる。戻る操作
+     * （端末バック／画面内の戻るボタン）では、読書位置を変えずに閉じる。
+     * 今読んでいる段落に対応する項目はアダプタ側でハイライトする。
+     * 目次データが無い本では、一覧の代わりに「目次はありません」と出す。
+     */
+    private fun showEpubTocScreen() {
         val book = epubBook
-        if (book == null || book.toc.isEmpty()) {
+        if (book == null) {
             showSnackbar(getString(R.string.vertical_typeset_epub_toc_empty))
             return
         }
-        val labels = book.toc.map { it.label }.toTypedArray()
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.vertical_typeset_epub_toc)
-            .setItems(labels) { _, which ->
-                val entry = book.toc[which]
+        val adapter =
+            EpubTocAdapter(book.toc) { entry ->
+                hideEpubTocScreen()
                 val fragment = JSONObject.quote(entry.fragment)
                 webViewLayout.evaluateJavascript(
                     "window.__vrEpubGoToChapter && " +
                         "window.__vrEpubGoToChapter(${entry.chapterIndex}, $fragment)",
                 )
             }
-            .show()
+        adapter.currentIndex = epubCurrentTocIndex
+        epubTocAdapter = adapter
+        binding.epubTocList.adapter = adapter
+        val hasToc = book.toc.isNotEmpty()
+        binding.epubTocEmpty.isVisible = !hasToc
+        binding.epubTocList.isVisible = hasToc
+        binding.epubTocOverlay.isVisible = true
+        epubTocShown = true
+        // 今読んでいる項目が見える位置まで一覧をスクロールしておく
+        if (hasToc && epubCurrentTocIndex > 0) {
+            binding.epubTocList.scrollToPosition(epubCurrentTocIndex)
+        }
+    }
+
+    /** 目次画面を閉じる（読書位置は変えない）。 */
+    private fun hideEpubTocScreen() {
+        if (!epubTocShown) return
+        epubTocShown = false
+        binding.epubTocOverlay.isVisible = false
+        epubTocAdapter = null
     }
 
     /** スクリプト側（段落ナビ・自己回復）からの vrepub: 通知を受ける。 */
     private fun handleEpubCommand(command: String) {
         when {
+            command.startsWith("tocactive/") -> {
+                // 今読んでいる段落に対応する目次項目（目次画面のハイライト用）
+                epubCurrentTocIndex =
+                    command.removePrefix("tocactive/").toIntOrNull() ?: -1
+                epubTocAdapter?.currentIndex = epubCurrentTocIndex
+            }
             command.startsWith("save/") -> {
                 val index = command.removePrefix("save/").toIntOrNull() ?: return
                 epubBook?.let { book ->
@@ -911,6 +963,8 @@ class ReviewerFragment :
     /** EPUB モードの後片付け（複数経路から呼ばれても安全な冪等処理）。 */
     private fun finishEpubMode() {
         hideEpubLoading()
+        hideEpubTocScreen()
+        epubCurrentTocIndex = -1
         if (epubBook == null) return
         epubBook = null
         epubFromDeckList = false

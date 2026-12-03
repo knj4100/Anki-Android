@@ -59,6 +59,8 @@ object EpubReader {
         val chapterIndex: Int,
         /** リンク先のフラグメント（# の後ろ）。なければ空文字。 */
         val fragment: String,
+        /** 目次の階層（0 = 最上位。nav のリスト入れ子／NCX の navPoint 入れ子から数える）。 */
+        val level: Int = 0,
     )
 
     /** DRM で保護された EPUB。 */
@@ -380,6 +382,7 @@ object EpubReader {
      * EPUB 2 は spine の toc 属性が指す NCX の navMap を読む。
      * 章インデックスは [chapterPaths] と突き合わせて解決する
      * （spine に無いファイルへのリンクは -1 になる）。
+     * 階層（level）は nav のリスト入れ子／NCX の navPoint 入れ子から数える。
      */
     private fun parseToc(
         manifest: Map<String, Pair<String, String>>,
@@ -418,17 +421,29 @@ object EpubReader {
                 val tocPos = navText.indexOf("epub:type=\"toc\"")
                 val scope = if (tocPos >= 0) navText.substring(tocPos) else navText
                 val result = mutableListOf<TocEntry>()
-                Regex("""<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
-                    .findAll(scope)
-                    .forEach { match ->
-                        val label =
-                            unescapeXml(match.groupValues[2].replace(Regex("<[^>]+>"), ""))
-                                .replace(Regex("\\s+"), " ")
-                                .trim()
-                        if (label.isEmpty()) return@forEach
-                        val (chapterIndex, fragment) = resolveChapter(navDir, match.groupValues[1])
-                        result.add(TocEntry(label, chapterIndex, fragment))
+                // リスト（ol/ul）の入れ子を数えながらリンクを走査し、階層を求める
+                var listDepth = 0
+                Regex(
+                    """</?(?:ol|ul)\b[^>]*>|<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>""",
+                    RegexOption.DOT_MATCHES_ALL,
+                ).findAll(scope).forEach { match ->
+                    val token = match.value
+                    when {
+                        token.startsWith("<a") -> {
+                            val label =
+                                unescapeXml(match.groupValues[2].replace(Regex("<[^>]+>"), ""))
+                                    .replace(Regex("\\s+"), " ")
+                                    .trim()
+                            if (label.isEmpty()) return@forEach
+                            val (chapterIndex, fragment) = resolveChapter(navDir, match.groupValues[1])
+                            result.add(
+                                TocEntry(label, chapterIndex, fragment, level = maxOf(0, listDepth - 1)),
+                            )
+                        }
+                        token.startsWith("</") -> listDepth = maxOf(0, listDepth - 1)
+                        else -> listDepth++
                     }
+                }
                 if (result.isNotEmpty()) return result
             }
         }
@@ -440,23 +455,38 @@ object EpubReader {
         val ncxText = entries[ncxPath] ?: return emptyList()
         val navMapPos = ncxText.indexOf("<navMap")
         val scope = if (navMapPos >= 0) ncxText.substring(navMapPos) else ncxText
+        // navMap の範囲だけを見る（後続の pageList 等を目次に含めない）
+        val navMapEnd = scope.indexOf("</navMap>")
+        val navMapScope = if (navMapEnd >= 0) scope.substring(0, navMapEnd) else scope
         val ncxDir = ncxPath.substringBeforeLast('/', "")
-        val labels =
-            Regex("""<text>(.*?)</text>""", RegexOption.DOT_MATCHES_ALL)
-                .findAll(scope)
-                .map { unescapeXml(it.groupValues[1]).replace(Regex("\\s+"), " ").trim() }
-                .toList()
-        val srcs =
-            Regex("""<content\b[^>]*src="([^"]+)"""")
-                .findAll(scope)
-                .map { it.groupValues[1] }
-                .toList()
         val result = mutableListOf<TocEntry>()
-        labels.forEachIndexed { i, label ->
-            val src = srcs.getOrNull(i) ?: return@forEachIndexed
-            if (label.isEmpty()) return@forEachIndexed
-            val (chapterIndex, fragment) = resolveChapter(ncxDir, src)
-            result.add(TocEntry(label, chapterIndex, fragment))
+        // navPoint の入れ子を数えながら、ラベル（<text>）とリンク先
+        // （<content src>）を文書順に対応づけ、階層も求める
+        var navPointDepth = 0
+        var pendingLabel: String? = null
+        var pendingLevel = 0
+        Regex(
+            """<navPoint\b[^>]*>|</navPoint\s*>|<text>(.*?)</text>|<content\b[^>]*src="([^"]+)"""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).findAll(navMapScope).forEach { match ->
+            val token = match.value
+            when {
+                token.startsWith("</navPoint") -> navPointDepth = maxOf(0, navPointDepth - 1)
+                token.startsWith("<navPoint") -> navPointDepth++
+                token.startsWith("<text>") -> {
+                    pendingLabel =
+                        unescapeXml(match.groupValues[1]).replace(Regex("\\s+"), " ").trim()
+                    pendingLevel = maxOf(0, navPointDepth - 1)
+                }
+                token.startsWith("<content") -> {
+                    val label = pendingLabel
+                    if (!label.isNullOrEmpty()) {
+                        val (chapterIndex, fragment) = resolveChapter(ncxDir, match.groupValues[2])
+                        result.add(TocEntry(label, chapterIndex, fragment, pendingLevel))
+                    }
+                    pendingLabel = null
+                }
+            }
         }
         return result
     }

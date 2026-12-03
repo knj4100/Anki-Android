@@ -232,4 +232,62 @@
             android:text="@string/vertical_typeset_epub_loading"
             android:textSize="14sp" />
     </LinearLayout>
+
+    <!-- フォーク独自機能：EPUB の目次画面。読書中にメニュー「目次」から
+         開く全画面表示（旧・目次ダイアログの置き換え）。章を選ぶとその章へ
+         移動して閉じ、戻る操作では位置を変えずに閉じる。必要なときだけ
+         開く画面で、常駐要素ではない。ReviewerFragment が出し入れする。 -->
+    <LinearLayout
+        android:id="@+id/epub_toc_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="?attr/colorSurface"
+        android:clickable="true"
+        android:focusable="true"
+        android:orientation="vertical"
+        android:visibility="gone"
+        tools:visibility="visible">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp">
+
+            <androidx.appcompat.widget.AppCompatImageButton
+                android:id="@+id/epub_toc_close"
+                style="?actionButtonStyle"
+                android:layout_width="?minTouchTargetSize"
+                android:layout_height="?actionBarSize"
+                android:contentDescription="@string/abc_action_bar_up_description"
+                android:src="@drawable/ic_baseline_arrow_back_24" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:text="@string/vertical_typeset_epub_toc"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/epub_toc_empty"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="@string/vertical_typeset_epub_toc_empty"
+            android:textSize="15sp"
+            android:visibility="gone"
+            tools:visibility="visible" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/epub_toc_list"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+    </LinearLayout>
 </androidx.coordinatorlayout.widget.CoordinatorLayout>
