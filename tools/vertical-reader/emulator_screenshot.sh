@@ -21,7 +21,10 @@ cd "$(dirname "$0")/../.."
 
 PKG=com.ichi2.anki.debug
 MAIN="$PKG/com.ichi2.anki.IntentHandler"
-COLL_DIR="/sdcard/Android/data/$PKG/files/AnkiDroid"
+# コレクション置き場は権限状態で変わる（selectAnkiDroidFolder）：
+# PUBLIC（/sdcard/AnkiDroid）か APP_PRIVATE（アプリ専用外部フォルダ）。
+# 試行3では片方だけに置いて空コレクションになったため、両方へ配置する。
+COLL_DIRS="/sdcard/AnkiDroid /sdcard/Android/data/$PKG/files/AnkiDroid"
 OUT=screenshots
 DBG=emulator-debug
 mkdir -p "$OUT" "$DBG"
@@ -42,10 +45,15 @@ adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
 rm -rf seed && mkdir -p seed
 python3 -c "import zipfile; zipfile.ZipFile('sample.apkg').extract('collection.anki2', 'seed')" \
   || { log "APKG_EXTRACT_FAILED"; exit 1; }
-adb shell mkdir -p "$COLL_DIR" || true
-adb push seed/collection.anki2 "$COLL_DIR/collection.anki2" \
-  || { log "SEED_FAILED"; exit 1; }
-log "Seeded collection into $COLL_DIR"
+for d in $COLL_DIRS; do
+  adb shell mkdir -p "$d" || true
+  adb push seed/collection.anki2 "$d/collection.anki2" \
+    || { log "SEED_FAILED ($d)"; exit 1; }
+  log "Seeded collection into $d"
+done
+adb shell ls -la /sdcard/AnkiDroid/ > "$DBG/storage_before.txt" 2>&1 || true
+adb shell ls -la "/sdcard/Android/data/$PKG/files/AnkiDroid/" >> "$DBG/storage_before.txt" 2>&1 || true
+adb logcat -c || true
 
 dump_ui() {
   adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1
@@ -92,9 +100,20 @@ REACHED=""
 for i in $(seq 1 40); do
   dump_ui
   cp "$DBG/ui.xml" "$DBG/ui_step_$i.xml" 2>/dev/null || true
+  if ! in_app; then
+    # アプリ外（ランチャー等）に出てしまったら、BACK ではなく再起動で戻す
+    log "Not in app at step $i; relaunching"
+    adb shell am start -W -n "$MAIN" || true
+    sleep 3
+    continue
+  fi
   if ui_has "Show Answer" || ui_has "解答を表示"; then
     log "Reviewer (question side) reached at step $i"
     REACHED="front"
+    break
+  fi
+  if ui_has "Collection is empty"; then
+    log "COLLECTION_EMPTY: seeded collection was not picked up"
     break
   fi
   if ui_has "WebView is outdated"; then
@@ -140,7 +159,9 @@ else
   adb exec-out screencap -p > "$OUT/last_state.png" || true
 fi
 
-adb logcat -d -t 800 > "$DBG/logcat.txt" 2>/dev/null || true
+adb logcat -d > "$DBG/logcat.txt" 2>/dev/null || true
+adb shell ls -la /sdcard/AnkiDroid/ > "$DBG/storage_after.txt" 2>&1 || true
+adb shell ls -la "/sdcard/Android/data/$PKG/files/AnkiDroid/" >> "$DBG/storage_after.txt" 2>&1 || true
 dump_ui
 
 ls -la "$OUT"
