@@ -22,7 +22,7 @@
         android:layout_height="48dp"
         android:layout_marginEnd="16dp"
         android:contentDescription="@string/vertical_typeset_epub_kind"
-        android:scaleType="center_inside"
+        android:scaleType="centerInside"
         android:src="@drawable/ic_manual_black_24dp" />
 
     <LinearLayout
