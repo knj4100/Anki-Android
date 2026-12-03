@@ -142,7 +142,7 @@
   // ---- EPUB の状態（新レビュアー専用） -----------------------------------
   // Kotlin 側から章（XHTML）を受け取り、段落へ分解して保持する。
   // 表示は通常のカードと同じ #qa パイプラインへ段落を供給して行う。
-  var epub = null; // { title, paragraphs, index, active, chapterTitles }
+  var epub = null; // { title, paragraphs, index, active, chapterTitles, toc }
   var epubPendingChapters = []; // [{ html, base }] base は章ファイルの EPUB 内パス
   var epubPendingStart = null;
   // EPUB 内の画像（解決済みパス -> data URI）。Kotlin 側が章に続けて渡す。
@@ -187,6 +187,43 @@
     try {
       window.location.href = 'vrepub:' + detail;
     } catch (e) { /* WebView 側で横取りされる */ }
+  }
+
+  // ---- EPUB：目次画面向けの現在位置通知 --------------------------------
+  // 目次項目のうち、今表示している段落を含む（または直前にある）項目を
+  // 現在位置として Kotlin 側へ知らせる（目次画面のハイライト用）。
+  // 値が変わったときだけ通知する。
+  var epubLastTocActive = null;
+
+  // 目次項目が指す段落の位置。解決できなければ -1。
+  function epubTocTargetParagraph(entry) {
+    if (!entry) return -1;
+    if (entry.fragment) {
+      var byId = epubIdIndex[entry.chapter + '#' + entry.fragment];
+      if (typeof byId === 'number') return byId;
+    }
+    if (entry.chapter != null && entry.chapter >= 0 &&
+      typeof epubChapterStarts[entry.chapter] === 'number') {
+      return epubChapterStarts[entry.chapter];
+    }
+    return -1;
+  }
+
+  function epubActiveTocIndex() {
+    if (!epub || !epub.toc) return -1;
+    var active = -1;
+    for (var i = 0; i < epub.toc.length; i++) {
+      var target = epubTocTargetParagraph(epub.toc[i]);
+      if (target >= 0 && target <= epub.index) active = i;
+    }
+    return active;
+  }
+
+  function notifyEpubTocActive() {
+    var active = epubActiveTocIndex();
+    if (active === epubLastTocActive) return;
+    epubLastTocActive = active;
+    epubNotify('tocactive/' + active);
   }
 
   // ---- EPUB：書籍 CSS の簡易解釈 ----------------------------------------
@@ -1622,6 +1659,7 @@
       hideEpubNote();
       epub.index = clamped;
       epubNotify('save/' + epub.index);
+      notifyEpubTocActive();
       feedEpubParagraph();
     }
 
@@ -2194,6 +2232,7 @@
       title: payload.title || '',
       paragraphs: paragraphs,
       chapterTitles: chapterTitles,
+      toc: toc,
       index: Math.max(0, Math.min(startIndex, paragraphs.length - 1)),
       active: true
     };
@@ -2206,6 +2245,7 @@
       // エンジン読み込み完了後に開始する
       epubPendingStart = true;
     }
+    notifyEpubTocActive();
   }
 
   window.__vrEpubGoToChapter = function (chapter, fragment) {
@@ -2231,6 +2271,7 @@
     epubIdInfo = {};
     epubIdIndex = {};
     epubChapterStarts = [];
+    epubLastTocActive = null;
     epubNotify('close');
   };
 
