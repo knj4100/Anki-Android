@@ -56,6 +56,9 @@ enum class ViewerAction(
     // Fork-only: typeset settings dialog in the new study screen
     TYPESET_SETTINGS(R.id.action_typeset_settings, drawableRes = null, MENU_ONLY),
 
+    // Fork-only: open an EPUB inside the new study screen
+    EPUB_OPEN(R.id.action_epub_open, drawableRes = null, MENU_ONLY),
+
     // Disabled
     BROWSE(R.id.action_browse, R.drawable.ic_flashcard_black, DISABLED),
     STATISTICS(R.id.action_statistics, R.drawable.ic_bar_chart_black, DISABLED),
@@ -245,6 +248,7 @@ enum class ViewerAction(
             SUSPEND_MENU,
             FLAG_MENU,
             TYPESET_SETTINGS,
+            EPUB_OPEN,
             -> emptyList()
         }
 
@@ -273,6 +277,7 @@ enum class ViewerAction(
                 RESET_PROGRESS -> getString(CommonString.card_editor_reset_card)
                 TOGGLE_AUTO_ADVANCE -> getString(CommonString.toggle_auto_advance)
                 TYPESET_SETTINGS -> getString(R.string.vertical_typeset_dialog_title)
+                EPUB_OPEN -> getString(R.string.vertical_typeset_epub_open)
                 RECORD_VOICE -> getString(CommonString.record_voice)
                 PLAY_MEDIA -> getString(CommonString.replay_media)
                 USER_ACTION_1 -> getString(CommonString.user_action_1)

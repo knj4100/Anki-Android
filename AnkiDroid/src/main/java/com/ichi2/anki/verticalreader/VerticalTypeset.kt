@@ -74,6 +74,9 @@ object VerticalTypeset {
         val paddingY: Int = 32,
         val paddingX: Int = 24,
         val dividesByWords: Boolean = false,
+        /** 英数字（欧文・数字）の日本語に対する相対サイズ（%）。既定 95 は
+         * エンジン組み込みの latin スケールで、v5 までの見た目を維持する。 */
+        val latinScalePercent: Int = 95,
     )
 
     const val KEY_MODE = "verticalTypesetMode"
@@ -84,6 +87,7 @@ object VerticalTypeset {
     const val KEY_PADDING_Y = "verticalTypesetPaddingY"
     const val KEY_PADDING_X = "verticalTypesetPaddingX"
     const val KEY_DIVIDES_BY_WORDS = "verticalTypesetDivideByWords"
+    const val KEY_LATIN_SCALE = "verticalTypesetLatinScale"
 
     /** v2 までの ON/OFF 設定。KEY_MODE 未設定のときの移行元として読む。 */
     private const val LEGACY_KEY_ENABLED = "verticalTypesetEnabled"
@@ -113,6 +117,7 @@ object VerticalTypeset {
             paddingY = prefs.getInt(KEY_PADDING_Y, 32).coerceIn(0, 64),
             paddingX = prefs.getInt(KEY_PADDING_X, 24).coerceIn(0, 48),
             dividesByWords = prefs.getBoolean(KEY_DIVIDES_BY_WORDS, false),
+            latinScalePercent = prefs.getInt(KEY_LATIN_SCALE, 95).coerceIn(50, 100),
         )
     }
 
@@ -130,6 +135,7 @@ object VerticalTypeset {
             putInt(KEY_PADDING_Y, settings.paddingY.coerceIn(0, 64))
             putInt(KEY_PADDING_X, settings.paddingX.coerceIn(0, 48))
             putBoolean(KEY_DIVIDES_BY_WORDS, settings.dividesByWords)
+            putInt(KEY_LATIN_SCALE, settings.latinScalePercent.coerceIn(50, 100))
             putBoolean(LEGACY_KEY_ENABLED, settings.mode != Mode.OFF)
         }
     }
@@ -146,6 +152,7 @@ object VerticalTypeset {
             put("paddingY", settings.paddingY)
             put("paddingX", settings.paddingX)
             put("dividesByWords", settings.dividesByWords)
+            put("latinScale", settings.latinScalePercent / 100.0)
         }.toString()
 
     fun isEnabled(context: Context): Boolean = settings(context).mode != Mode.OFF

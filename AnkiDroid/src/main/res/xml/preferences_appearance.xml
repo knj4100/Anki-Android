@@ -173,6 +173,13 @@
             android:title="@string/vertical_typeset_pref_padding_x"
             app:min="0"
             app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:defaultValue="95"
+            android:key="verticalTypesetLatinScale"
+            android:max="100"
+            android:title="@string/vertical_typeset_pref_latin_scale"
+            app:min="50"
+            app:showSeekBarValue="true" />
     </PreferenceCategory>
 
     <com.ichi2.preferences.RelatedSettingsPreference

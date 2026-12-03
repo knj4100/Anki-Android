@@ -18,6 +18,8 @@ import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.ActionMenuView
@@ -81,6 +83,7 @@ import com.ichi2.anki.utils.ext.collectInViewLifecycle
 import com.ichi2.anki.utils.ext.sharedPrefs
 import com.ichi2.anki.utils.ext.showDialogFragment
 import com.ichi2.anki.utils.ext.window
+import com.ichi2.anki.verticalreader.EpubReader
 import com.ichi2.anki.verticalreader.VerticalTypeset
 import com.ichi2.anki.workarounds.SafeWebViewLayout
 import com.ichi2.compose.theme.AnkiDroidTheme
@@ -90,11 +93,14 @@ import com.ichi2.utils.ViewGroupUtils.setRenderWorkaround
 import com.ichi2.utils.show
 import com.squareup.seismic.ShakeDetector
 import dev.androidbroadcast.vbpd.viewBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import timber.log.Timber
 import java.util.Locale
 import kotlin.math.abs
@@ -118,6 +124,14 @@ class ReviewerFragment :
     override val webViewLayout: SafeWebViewLayout get() = binding.webViewLayout
     private lateinit var bindingMap: BindingMap<ReviewerBinding, ViewerAction>
     private lateinit var reviewerWebViewClient: ReviewerWebViewClient
+
+    // フォーク独自機能：EPUB 読書（この画面の中で開く。復習とは切り離す）
+    private var epubBook: EpubReader.Book? = null
+
+    private val epubPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) loadEpub(uri)
+        }
     private var shakeDetector: AnkiShakeDetector? = null
     private val whiteboardFragment get() = childFragmentManager.findFragmentByTag(WhiteboardFragment::class.jvmName) as? WhiteboardFragment
     private val isBigScreen: Boolean get() = resources.configuration.smallestScreenWidthDp >= 720
@@ -174,8 +188,28 @@ class ReviewerFragment :
         super.onViewCreated(view, savedInstanceState)
 
         binding.backButton.setOnClickListener {
-            requireActivity().finish()
+            // EPUB 表示中は、画面を閉じずに EPUB を閉じる
+            if (epubBook != null) {
+                exitEpub()
+            } else {
+                requireActivity().finish()
+            }
         }
+
+        // 端末の戻る操作も、EPUB 表示中は EPUB を閉じる操作にする
+        requireActivity().onBackPressedDispatcher.addCallback(
+            viewLifecycleOwner,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (epubBook != null) {
+                        exitEpub()
+                    } else {
+                        isEnabled = false
+                        requireActivity().onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            },
+        )
 
         setupBindings()
         setupImmersiveMode()
@@ -203,7 +237,10 @@ class ReviewerFragment :
             }.launchIn(viewScope)
 
         viewModel.gestureFlow.collectInViewLifecycle { rawGesture ->
-            reviewerWebViewClient.onGesture(rawGesture)
+            // EPUB 表示中は復習ジェスチャーを通さない（読書に専念させる）
+            if (epubBook == null) {
+                reviewerWebViewClient.onGesture(rawGesture)
+            }
         }
 
         viewModel.statesMutationEvalFlow
@@ -355,6 +392,8 @@ class ReviewerFragment :
 
     @NeedsTest("Whiteboard takes priority on key events")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // EPUB 表示中はレビュアーのキー割当を通さない
+        if (epubBook != null) return false
         if (
             event.action != KeyEvent.ACTION_DOWN ||
             view?.let { binding.typeAnswerEditText }?.isFocused == true
@@ -366,9 +405,19 @@ class ReviewerFragment :
 
     override fun onMenuItemClick(item: MenuItem): Boolean {
         Timber.v("ReviewerFragment::onMenuItemClick %s", item)
+        // EPUB（フォーク独自機能）はファイル選択を開くため、ここで横取りする
+        if (item.itemId == R.id.action_epub_open) {
+            epubPicker.launch(arrayOf("application/epub+zip", "application/octet-stream"))
+            return true
+        }
         // 組版設定（フォーク独自機能）はダイアログを開くため、ここで横取りする
         if (item.itemId == R.id.action_typeset_settings) {
             showTypesetSettingsDialog()
+            return true
+        }
+        // EPUB 表示中は、カードに対する操作（編集・保留など）を通さない
+        if (epubBook != null) {
+            showSnackbar(getString(R.string.vertical_typeset_epub_mode_notice))
             return true
         }
         if (item.hasSubMenu()) return false
@@ -397,6 +446,8 @@ class ReviewerFragment :
         val paddingYValue = view.findViewById<TextView>(R.id.typeset_padding_y_value)
         val paddingXSeek = view.findViewById<SeekBar>(R.id.typeset_padding_x_seek)
         val paddingXValue = view.findViewById<TextView>(R.id.typeset_padding_x_value)
+        val latinScaleSeek = view.findViewById<SeekBar>(R.id.typeset_latin_scale_seek)
+        val latinScaleValue = view.findViewById<TextView>(R.id.typeset_latin_scale_value)
         val dividesSwitch = view.findViewById<SwitchCompat>(R.id.typeset_divides_switch)
 
         val current = VerticalTypeset.settings(context)
@@ -419,6 +470,7 @@ class ReviewerFragment :
         lineHeightSeek.progress = (current.lineHeightScale * 10).roundToInt() - 12
         paddingYSeek.progress = current.paddingY
         paddingXSeek.progress = current.paddingX
+        latinScaleSeek.progress = current.latinScalePercent - 50
         dividesSwitch.isChecked = current.dividesByWords
 
         fun readSettings(): VerticalTypeset.Settings =
@@ -441,6 +493,7 @@ class ReviewerFragment :
                 paddingY = paddingYSeek.progress,
                 paddingX = paddingXSeek.progress,
                 dividesByWords = dividesSwitch.isChecked,
+                latinScalePercent = latinScaleSeek.progress + 50,
             )
 
         fun refreshValues() {
@@ -450,6 +503,7 @@ class ReviewerFragment :
             lineHeightValue.text = String.format(Locale.ROOT, "%.1f", s.lineHeightScale)
             paddingYValue.text = s.paddingY.toString()
             paddingXValue.text = s.paddingX.toString()
+            latinScaleValue.text = "${s.latinScalePercent}%"
         }
 
         fun apply() {
@@ -474,7 +528,7 @@ class ReviewerFragment :
 
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             }
-        listOf(fontSizeSeek, letterSpacingSeek, lineHeightSeek, paddingYSeek, paddingXSeek)
+        listOf(fontSizeSeek, letterSpacingSeek, lineHeightSeek, paddingYSeek, paddingXSeek, latinScaleSeek)
             .forEach { it.setOnSeekBarChangeListener(seekListener) }
         modeGroup.setOnCheckedChangeListener { _, _ -> apply() }
         fontGroup.setOnCheckedChangeListener { _, _ -> apply() }
@@ -486,6 +540,95 @@ class ReviewerFragment :
             .setView(view)
             .setPositiveButton(CommonString.dialog_ok) { _, _ -> }
             .show()
+    }
+
+    /**
+     * EPUB 読書（フォーク独自機能）。
+     *
+     * 専用画面は作らず、この学習画面のカード表示領域（WebView）の中で
+     * 段落を表示する。組版・組版設定・ジェスチャーの基盤はカード表示と
+     * 同じものを使い、段落の供給と前後移動はスクリプト側
+     * （vertical_typeset.js の __vrEpub*）が担う。
+     *
+     * 復習との切り離し：表示中は回答ボタン領域を隠し、ジェスチャー・
+     * キー割当・カード操作メニューを通さない。読書位置は
+     * SharedPreferences にのみ保存し、コレクションやスケジューラには
+     * 一切触れない。裏面は存在しない（段落は単面表示）。
+     */
+    private fun loadEpub(uri: Uri) {
+        val context = requireContext()
+        viewLifecycleOwner.lifecycleScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { EpubReader.load(context, uri) }
+            }.fold(
+                onSuccess = { book -> startEpub(book) },
+                onFailure = { error ->
+                    Timber.w(error, "EPUB: failed to load %s", uri)
+                    showSnackbar(
+                        getString(
+                            if (error is EpubReader.DrmException) {
+                                R.string.vertical_typeset_epub_error_drm
+                            } else {
+                                R.string.vertical_typeset_epub_error_parse
+                            },
+                        ),
+                    )
+                },
+            )
+        }
+    }
+
+    private fun startEpub(book: EpubReader.Book) {
+        epubBook = book
+        // 復習UI（回答ボタン）を隠して読書モードにする
+        binding.answerArea.isVisible = false
+        val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
+        book.chapters.forEach { chapter ->
+            val quoted = JSONObject.quote(chapter)
+            webViewLayout.evaluateJavascript(
+                "window.__vrEpubAddChapter && window.__vrEpubAddChapter($quoted)",
+            )
+        }
+        val payload =
+            JSONObject()
+                .put("title", book.title)
+                .put("startIndex", startIndex)
+                .toString()
+        webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart($payload)")
+    }
+
+    /** スクリプト側（段落ナビ・自己回復）からの vrepub: 通知を受ける。 */
+    private fun handleEpubCommand(command: String) {
+        when {
+            command.startsWith("save/") -> {
+                val index = command.removePrefix("save/").toIntOrNull() ?: return
+                epubBook?.let { book ->
+                    EpubReader.savePosition(requireContext(), book.bookId, index)
+                }
+            }
+            command == "close" -> finishEpubMode()
+            command == "error/empty" -> {
+                finishEpubMode()
+                showSnackbar(getString(R.string.vertical_typeset_epub_error_empty))
+            }
+            command == "error/unsupported" -> {
+                finishEpubMode()
+                showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
+            }
+        }
+    }
+
+    /** EPUB を閉じる（DOM の復元はスクリプト側の __vrEpubStop が行う）。 */
+    private fun exitEpub() {
+        webViewLayout.evaluateJavascript("window.__vrEpubStop && window.__vrEpubStop()")
+        finishEpubMode()
+    }
+
+    /** EPUB モードの後片付け（複数経路から呼ばれても安全な冪等処理）。 */
+    private fun finishEpubMode() {
+        if (epubBook == null) return
+        epubBook = null
+        binding.answerArea.isVisible = Prefs.showAnswerButtons
     }
 
     @NeedsTest("Whiteboard takes priority on shake events")
@@ -849,6 +992,11 @@ class ReviewerFragment :
             url: Uri,
         ): Boolean {
             return when (url.scheme) {
+                // フォーク独自機能：EPUB の段落ナビ等からの通知
+                "vrepub" -> {
+                    handleEpubCommand(url.toString().removePrefix("vrepub:"))
+                    true
+                }
                 "ankidroid" -> {
                     when (url.host) {
                         "show-answer" -> viewModel.onShowAnswer()

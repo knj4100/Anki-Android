@@ -792,6 +792,8 @@ class ReviewerViewModel(
                     // フォーク独自機能：組版設定ダイアログは ReviewerFragment が
                     // メニュークリックを横取りして開くため、ここでは何もしない
                     ViewerAction.TYPESET_SETTINGS -> {}
+                    // フォーク独自機能：EPUB も同様に ReviewerFragment が横取りする
+                    ViewerAction.EPUB_OPEN -> {}
                 }
             }
         }

@@ -17,6 +17,14 @@
     <string name="vertical_typeset_pref_line_height">行間（倍率）</string>
     <string name="vertical_typeset_pref_padding_y">余白・上下（px）</string>
     <string name="vertical_typeset_pref_padding_x">余白・左右（px）</string>
+    <string name="vertical_typeset_pref_latin_scale">英数字のサイズ（日本語比・%）</string>
+
+    <!-- EPUB（フォーク独自機能）：新レビュアーの中で開く読書機能 -->
+    <string name="vertical_typeset_epub_open">EPUBを開く</string>
+    <string name="vertical_typeset_epub_error_drm">このEPUBはDRMで保護されているため開けません</string>
+    <string name="vertical_typeset_epub_error_parse">EPUBを開けませんでした</string>
+    <string name="vertical_typeset_epub_error_empty">表示できる段落がありませんでした</string>
+    <string name="vertical_typeset_epub_mode_notice">EPUB表示中はこの操作は使えません</string>
 
     <!-- 学習中メニュー（新レビュアー）の組版設定ダイアログ -->
     <string name="vertical_typeset_dialog_title">組版設定</string>
