@@ -10,7 +10,9 @@
 // - 新レビュアー: #qa があり、内容は JS で差し替えられる。元の内容は自前の
 //   非表示要素（#vr-source）へ移し、#qa の可視要素は組版ビューだけにする
 //   （元内容と組版結果の重複表示を防ぐ）。#qa の childList を MutationObserver
-//   で監視し、差し替えのたびに組み直す。スクロールは組版コンテナの内側だけで
+//   で監視し、差し替えのたびに組み直す。差し替えで自前要素ごと消えた場合は
+//   ビューを作り直し、組版に失敗した場合は元の表示に戻す（真っ白にしない）。
+//   スクロールは組版コンテナの内側だけで
 //   完結させ、新レビュアーのジェスチャー判定（getScrollDirection）に
 //   スクロール可能要素として認識させる。
 //
@@ -184,55 +186,69 @@
     view.renderQueued = true;
     requestAnimationFrame(async function () {
       view.renderQueued = false;
-      if (!mountStoneText) {
-        view.blocks.forEach(showFallback);
-        view.wrap.style.opacity = '1';
-        return;
-      }
-      var sample = view.blocks.map(function (b) { return b.text; }).join('').slice(0, 200);
       try {
-        // Canvas計測の前にフォント読み込みを待つ（PoCと同じ手順）
-        await document.fonts.load(CONFIG.fontSize + 'px "' + CONFIG.fontFamilyName + '"', sample || 'あ');
-      } catch (e) { /* 端末フォントで継続 */ }
-      var height = view.flow.clientHeight;
-      var width = view.flow.clientWidth;
-      view.blocks.forEach(function (block) {
-        var options = {
-          text: block.text,
-          direction: VERTICAL ? 'tbRl' : 'lrTb',
-          width: VERTICAL ? 'auto' : width,
-          height: VERTICAL ? height : 'auto',
-          fontSize: CONFIG.fontSize,
-          lineHeightScale: CONFIG.lineHeightScale,
-          letterSpacing: CONFIG.letterSpacing,
-          fonts: { japanese: { family: CONFIG.fontFamily }, latin: { family: CONFIG.fontFamily } },
-          kinsoku: true,
-          punctuationMode: 'stone',
-          dividesByWords: !!CONFIG.dividesByWords,
-          allowsTateChuYoko: true
-        };
-        try {
-          if (block.handle) {
-            block.handle.update(options);
-          } else {
-            block.handle = mountStoneText(block.stone, Object.assign({}, options, {
-              onLayout: function () { showStone(block); }
-            }));
-          }
-          showStone(block);
-        } catch (e) {
-          destroyBlock(block);
-          block.stone.replaceChildren();
-          showFallback(block);
+        if (!mountStoneText) {
+          view.blocks.forEach(showFallback);
+          return;
         }
-      });
-      if (VERTICAL) {
-        view.flow.scrollLeft = 0;
-      } else {
-        view.flow.scrollTop = 0;
+        var sample = view.blocks.map(function (b) { return b.text; }).join('').slice(0, 200);
+        try {
+          // Canvas計測の前にフォント読み込みを待つ（PoCと同じ手順）。
+          // 応答が返らない端末でも止まらないよう、待ちには上限を設ける。
+          await Promise.race([
+            document.fonts.load(CONFIG.fontSize + 'px "' + CONFIG.fontFamilyName + '"', sample || 'あ'),
+            new Promise(function (resolve) { setTimeout(resolve, 300); })
+          ]);
+        } catch (e) { /* 端末フォントで継続 */ }
+        var height = view.flow.clientHeight;
+        var width = view.flow.clientWidth;
+        var successes = 0;
+        view.blocks.forEach(function (block) {
+          var options = {
+            text: block.text,
+            direction: VERTICAL ? 'tbRl' : 'lrTb',
+            width: VERTICAL ? 'auto' : width,
+            height: VERTICAL ? height : 'auto',
+            fontSize: CONFIG.fontSize,
+            lineHeightScale: CONFIG.lineHeightScale,
+            letterSpacing: CONFIG.letterSpacing,
+            fonts: { japanese: { family: CONFIG.fontFamily }, latin: { family: CONFIG.fontFamily } },
+            kinsoku: true,
+            punctuationMode: 'stone',
+            dividesByWords: !!CONFIG.dividesByWords,
+            allowsTateChuYoko: true
+          };
+          try {
+            if (block.handle) {
+              block.handle.update(options);
+            } else {
+              block.handle = mountStoneText(block.stone, Object.assign({}, options, {
+                onLayout: function () { showStone(block); }
+              }));
+            }
+            showStone(block);
+            successes++;
+          } catch (e) {
+            destroyBlock(block);
+            block.stone.replaceChildren();
+            showFallback(block);
+          }
+        });
+        if (VERTICAL) {
+          view.flow.scrollLeft = 0;
+        } else {
+          view.flow.scrollTop = 0;
+        }
+        // 全ブロックの組版に失敗したら、呼び出し側が元の表示へ戻す
+        if (view.blocks.length && successes === 0 && view.onTotalFailure && document.contains(view.back)) {
+          view.onTotalFailure();
+        }
+      } catch (e) {
+        view.blocks.forEach(showFallback);
+      } finally {
+        // フェードインは必ず完了させる（途中で例外があっても真っ白にしない）
+        view.wrap.style.opacity = '1';
       }
-      // 表裏・カード切替時のフェードイン（CSS transition 前提）
-      view.wrap.style.opacity = '1';
     });
   }
 
@@ -265,6 +281,12 @@
     var groups = splitGroups(extractText(inner));
     if (!groups.length) return null;
     var view = createView('vr-env-classic');
+    view.onTotalFailure = function () {
+      // 組版が全て失敗した場合は元の表示に戻す
+      view.blocks.forEach(destroyBlock);
+      view.back.remove();
+      content.style.display = '';
+    };
     content.style.display = 'none';
     content.parentNode.insertBefore(view.back, content.nextSibling);
     if (VERTICAL) {
@@ -291,7 +313,10 @@
     var view = null;
     var source = null;
     var signature = null;
-    var mutating = false;
+    // 現在の内容を「通常表示で確定」させたかどうか。対象外カードなどで
+    // 組版しないと決めた内容を、監視のたびに移し直して無限ループに
+    // ならないための印。
+    var settledPlain = false;
 
     function ensureSource() {
       source = qa.querySelector('#vr-source');
@@ -304,19 +329,35 @@
       return source;
     }
 
+    // 元内容を保持している要素。#vr-source が #qa の中に生きていればそれ、
+    // 無ければ #qa 自身。reviewer.js の差し替え（innerHTML 再設定）で
+    // 自前要素ごと消えた場合、source は文書から切り離された stale な
+    // 参照になるため、保持チェックが必須（v4 の真っ白バグの一因）。
+    function contentHolder() {
+      if (source && qa.contains(source)) return source;
+      return qa;
+    }
+
+    // 元内容だけを複製して署名を取る（自前要素は除く）。内容が変わって
+    // いなければ、自分の DOM 操作で監視が再発火しても何もしない。
+    function probeSignature() {
+      var clone = contentHolder().cloneNode(true);
+      var own = clone.querySelectorAll('#vr-back, #vr-source');
+      for (var i = 0; i < own.length; i++) own[i].remove();
+      return signatureOf(clone);
+    }
+
     // #qa 直下にある元の内容ノードを #vr-source へ移す。
     // reviewer.js の差し替え（innerHTML 再設定）で自前要素ごと消えた場合は
     // 作り直してから移す。追記（裏面など）されたノードも順序どおりに移る。
     function collectOriginalNodes() {
       ensureSource();
-      mutating = true;
       var nodes = Array.prototype.slice.call(qa.childNodes);
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
         if (n.id === 'vr-back' || n.id === 'vr-source') continue;
         source.appendChild(n);
       }
-      mutating = false;
     }
 
     function teardown() {
@@ -326,46 +367,80 @@
         view = null;
       }
       if (source) {
-        // 元の内容を #qa 直下へ戻してから自前要素を取り除く
-        mutating = true;
-        while (source.firstChild) {
-          qa.insertBefore(source.firstChild, source);
+        if (qa.contains(source)) {
+          // 元の内容を #qa 直下へ戻してから自前要素を取り除く
+          while (source.firstChild) {
+            qa.insertBefore(source.firstChild, source);
+          }
+          source.remove();
         }
-        source.remove();
+        // 切り離された stale な source は中身ごと失われている（backend が
+        // 差し替え済み）ので、戻す対象は無い。参照だけを捨てる。
         source = null;
-        mutating = false;
       }
-      signature = null;
       qa.classList.remove('vr-on');
       document.documentElement.classList.remove('vr-active');
     }
 
+    // 組版が全ブロック失敗した場合の安全弁：元のカード表示に戻す。
+    function handleTotalFailure(failedView) {
+      if (view !== failedView) return;
+      teardown();
+      settledPlain = true;
+    }
+
     function check() {
-      if (!ENABLED) {
+      try {
+        checkInner();
+      } catch (e) {
+        // 組版処理の例外では、元の表示に戻して真っ白を防ぐ
+        try { teardown(); } catch (ignored) {}
+        settledPlain = true;
+      }
+    }
+
+    function checkInner() {
+      if (!ENABLED || engineFailed) {
         teardown();
+        signature = null;
+        settledPlain = false;
+        return;
+      }
+      // backend が #qa へ追記したノードがあれば、先に source へ取り込む
+      if (source && qa.contains(source)) collectOriginalNodes();
+      var sig = probeSignature();
+      // 内容の差し替え（innerHTML の再設定）で自前コンテナごと消えている
+      // ことがある。その場合は破棄して作り直す（v3 にあったガード。
+      // v4 で脱落し、切り離されたビューへ組版し続けて真っ白になった）。
+      var viewDetached = !!view && !qa.contains(view.back);
+      if (sig === signature && !viewDetached && (view || settledPlain)) return;
+      var holder = contentHolder();
+      var groups = splitGroups(extractText(holder));
+      if (hasBlockingContent(holder) || !groups.length) {
+        // 対象外カード・空テキストは通常表示のままにする
+        teardown();
+        signature = sig;
+        settledPlain = true;
         return;
       }
       collectOriginalNodes();
-      var sig = signatureOf(source);
-      if (sig === signature && view) return;
-      signature = sig;
-      if (hasBlockingContent(source)) {
-        teardown();
-        return;
-      }
-      var groups = splitGroups(extractText(source));
-      if (!groups.length) {
-        teardown();
-        return;
+      if (viewDetached) {
+        view.blocks.forEach(destroyBlock);
+        view = null;
       }
       if (!view) {
         view = createView('vr-env-new');
+        view.onTotalFailure = (function (created) {
+          return function () { handleTotalFailure(created); };
+        })(view);
         qa.appendChild(view.back);
       } else {
         syncViewMode(view);
       }
       qa.classList.add('vr-on');
       document.documentElement.classList.add('vr-active');
+      signature = sig;
+      settledPlain = false;
       setBlocks(view, groups);
       renderView(view);
     }
@@ -375,7 +450,6 @@
     });
 
     var observer = new MutationObserver(function () {
-      if (mutating) return;
       check();
     });
     observer.observe(qa, { childList: true });
@@ -385,6 +459,7 @@
       reapply: function () {
         // 設定変更時：現在の内容を新しい設定で組み直す
         signature = null;
+        settledPlain = false;
         if (view) syncViewMode(view);
         check();
         if (view) renderView(view);
