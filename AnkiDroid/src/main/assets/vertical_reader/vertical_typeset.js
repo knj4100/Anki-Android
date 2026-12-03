@@ -971,6 +971,8 @@
       index: Math.max(0, Math.min(startIndex, paragraphs.length - 1)),
       active: true
     };
+    // 段落総数を Kotlin 側へ知らせる（トップ画面の一覧表示用）
+    epubNotify('total/' + paragraphs.length);
     if (newEnv) {
       newEnv.enterEpub();
       epubNotify('save/' + epub.index);

@@ -83,6 +83,7 @@ import com.ichi2.anki.utils.ext.collectInViewLifecycle
 import com.ichi2.anki.utils.ext.sharedPrefs
 import com.ichi2.anki.utils.ext.showDialogFragment
 import com.ichi2.anki.utils.ext.window
+import com.ichi2.anki.verticalreader.EpubLibrary
 import com.ichi2.anki.verticalreader.EpubReader
 import com.ichi2.anki.verticalreader.VerticalTypeset
 import com.ichi2.anki.workarounds.SafeWebViewLayout
@@ -127,6 +128,9 @@ class ReviewerFragment :
 
     // フォーク独自機能：EPUB 読書（この画面の中で開く。復習とは切り離す）
     private var epubBook: EpubReader.Book? = null
+
+    /** トップ画面（デッキリスト）から渡された、開くべきライブラリ本の ID。ページ読み込み完了後に消費する。 */
+    private var pendingEpubBookId: String? = null
 
     private val epubPicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -186,6 +190,15 @@ class ReviewerFragment :
         savedInstanceState: Bundle?,
     ) {
         super.onViewCreated(view, savedInstanceState)
+
+        // フォーク独自機能：トップ画面から本を開く指定があれば控えておき、
+        // ページ読み込み完了後（onPageFinished）に開く。extra は消費したら消し、
+        // 画面再生成で同じ本が開き直さないようにする（v6 の「EPUB セッションは
+        // メモリ上のみ」という扱いに合わせる。再開は保存済みの読書位置から行える）。
+        pendingEpubBookId = requireActivity().intent.getStringExtra(EXTRA_EPUB_BOOK_ID)
+        if (pendingEpubBookId != null) {
+            requireActivity().intent.removeExtra(EXTRA_EPUB_BOOK_ID)
+        }
 
         binding.backButton.setOnClickListener {
             // EPUB 表示中は、画面を閉じずに EPUB を閉じる
@@ -555,13 +568,30 @@ class ReviewerFragment :
      * SharedPreferences にのみ保存し、コレクションやスケジューラには
      * 一切触れない。裏面は存在しない（段落は単面表示）。
      */
-    private fun loadEpub(uri: Uri) {
+    private fun loadEpub(
+        uri: Uri,
+        fromLibrary: Boolean = false,
+    ) {
         val context = requireContext()
         viewLifecycleOwner.lifecycleScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) { EpubReader.load(context, uri) }
             }.fold(
-                onSuccess = { book -> startEpub(book) },
+                onSuccess = { book ->
+                    startEpub(book)
+                    if (!fromLibrary) {
+                        // この画面から直接開いた本もライブラリへ登録し、
+                        // トップ画面の一覧に並ぶようにする（登録に失敗しても
+                        // 読書はそのまま続けられる）。
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) { EpubLibrary.importBook(context, uri) }
+                            }.onFailure { error ->
+                                Timber.w(error, "EPUB: failed to register book in library")
+                            }
+                        }
+                    }
+                },
                 onFailure = { error ->
                     Timber.w(error, "EPUB: failed to load %s", uri)
                     showSnackbar(
@@ -576,6 +606,17 @@ class ReviewerFragment :
                 },
             )
         }
+    }
+
+    /** トップ画面（デッキリスト）で選ばれたライブラリ本を開く。 */
+    private fun openLibraryBook(bookId: String) {
+        val file = EpubLibrary.fileFor(requireContext(), bookId)
+        if (!file.exists()) {
+            Timber.w("EPUB: library file missing for book %s", bookId)
+            showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
+            return
+        }
+        loadEpub(Uri.fromFile(file), fromLibrary = true)
     }
 
     private fun startEpub(book: EpubReader.Book) {
@@ -604,6 +645,13 @@ class ReviewerFragment :
                 val index = command.removePrefix("save/").toIntOrNull() ?: return
                 epubBook?.let { book ->
                     EpubReader.savePosition(requireContext(), book.bookId, index)
+                }
+            }
+            command.startsWith("total/") -> {
+                // 段落総数を控える（トップ画面の一覧で「段落 n / 総数」と出すため）
+                val count = command.removePrefix("total/").toIntOrNull() ?: return
+                epubBook?.let { book ->
+                    EpubReader.saveParagraphCount(requireContext(), book.bookId, count)
                 }
             }
             command == "close" -> finishEpubMode()
@@ -1036,6 +1084,13 @@ class ReviewerFragment :
                 val script = """document.body.style.zoom = `$scale`;"""
                 view?.evaluateJavascript(script, null)
             }
+            // フォーク独自機能：トップ画面から渡された本があればここで開く
+            // （組版スクリプトを含むページの読み込みが終わったこの時点なら、
+            // 段落を安全に供給できる）
+            pendingEpubBookId?.let { bookId ->
+                pendingEpubBookId = null
+                openLibraryBook(bookId)
+            }
         }
     }
 
@@ -1064,5 +1119,14 @@ class ReviewerFragment :
 
     companion object {
         fun getIntent(context: Context): Intent = CardViewerActivity.getIntent(context, ReviewerFragment::class)
+
+        /** トップ画面（デッキリスト）からライブラリ本を開くための extra。 */
+        const val EXTRA_EPUB_BOOK_ID = "com.ichi2.anki.verticalreader.EPUB_BOOK_ID"
+
+        /** ライブラリ本を開く Intent（フォーク独自機能）。 */
+        fun getIntent(
+            context: Context,
+            epubBookId: String,
+        ): Intent = getIntent(context).apply { putExtra(EXTRA_EPUB_BOOK_ID, epubBookId) }
     }
 }
