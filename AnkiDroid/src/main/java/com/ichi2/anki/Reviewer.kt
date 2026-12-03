@@ -1149,7 +1149,6 @@ open class Reviewer :
         addNoteLauncher.navigate(NoteEditorDestination.AddNoteFromReviewer(inverseAnimation))
     }
 
-    @NeedsTest("Starting animation from swipe is inverse to the finishing one")
     /**
      * 現在表示中のカード面（表／裏）のプレーンテキストを縦書きリーダーで開く。
      * レビュー自体の状態は変更しない。
@@ -1166,6 +1165,7 @@ open class Reviewer :
         startActivity(VerticalReaderActivity.getIntent(this, text))
     }
 
+    @NeedsTest("Starting animation from swipe is inverse to the finishing one")
     protected fun openCardInfo(fromGesture: Gesture? = null) {
         if (currentCard == null) {
             showSnackbar(getString(CommonString.multimedia_editor_something_wrong), Snackbar.LENGTH_SHORT)
