@@ -212,7 +212,7 @@ object VerticalTypeset {
             append(css)
             append("\n</style>\n")
             append("<script>window.__vrConfig = ")
-            append(config.toString())
+            append(config)
             append(";</script>\n")
             append("<script type=\"text/plain\" id=\"stone-bundle\">")
             append(bundle(context))
