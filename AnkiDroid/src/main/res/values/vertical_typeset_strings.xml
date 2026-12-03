@@ -26,6 +26,17 @@
     <string name="vertical_typeset_epub_error_empty">表示できる段落がありませんでした</string>
     <string name="vertical_typeset_epub_mode_notice">EPUB表示中はこの操作は使えません</string>
 
+    <!-- EPUB ライブラリ（フォーク独自機能）：トップ画面（デッキリスト）で管理する -->
+    <string name="vertical_typeset_epub_kind">EPUB</string>
+    <string name="vertical_typeset_epub_section">EPUB</string>
+    <string name="vertical_typeset_epub_import">EPUBをインポート</string>
+    <string name="vertical_typeset_epub_imported">EPUBをインポートしました</string>
+    <string name="vertical_typeset_epub_position">EPUB ・ 段落 %1$d / %2$d</string>
+    <string name="vertical_typeset_epub_position_no_total">EPUB ・ 段落 %1$d</string>
+    <string name="vertical_typeset_epub_delete">削除</string>
+    <string name="vertical_typeset_epub_delete_message">「%1$s」を削除しますか？端末内のコピーと読書位置が削除されます。</string>
+    <string name="vertical_typeset_epub_deleted">削除しました</string>
+
     <!-- 学習中メニュー（新レビュアー）の組版設定ダイアログ -->
     <string name="vertical_typeset_dialog_title">組版設定</string>
     <string name="vertical_typeset_dialog_divides_by_words">単語の途中で改行する</string>

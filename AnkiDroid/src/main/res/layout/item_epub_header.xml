@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- EPUB ライブラリのセクション見出し（フォーク独自機能） -->
+<com.ichi2.ui.FixedTextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/epub_header"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:paddingStart="@dimen/deck_picker_left_padding"
+    android:paddingEnd="@dimen/deck_picker_right_padding"
+    android:paddingTop="16dp"
+    android:paddingBottom="4dp"
+    android:text="@string/vertical_typeset_epub_section"
+    android:textColor="?android:textColorSecondary"
+    android:textSize="14sp"
+    android:textStyle="bold" />

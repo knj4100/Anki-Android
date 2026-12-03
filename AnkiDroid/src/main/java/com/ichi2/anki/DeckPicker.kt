@@ -18,6 +18,7 @@ import android.content.SharedPreferences
 import android.database.SQLException
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.util.Linkify
@@ -69,6 +70,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.flowWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.ConcatAdapter
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -203,6 +205,7 @@ import com.ichi2.anki.ui.animations.fadeIn
 import com.ichi2.anki.ui.animations.fadeOut
 import com.ichi2.anki.ui.internationalization.sentenceCase
 import com.ichi2.anki.ui.windows.permissions.PermissionsActivity
+import com.ichi2.anki.ui.windows.reviewer.ReviewerFragment
 import com.ichi2.anki.utils.Destination
 import com.ichi2.anki.utils.ShortcutUtils
 import com.ichi2.anki.utils.ext.collectInLifecycle
@@ -213,6 +216,9 @@ import com.ichi2.anki.utils.ext.positionIsVisible
 import com.ichi2.anki.utils.ext.setFragmentResultListener
 import com.ichi2.anki.utils.ext.setImageDrawableSafe
 import com.ichi2.anki.utils.ext.showDialogFragment
+import com.ichi2.anki.verticalreader.EpubBookAdapter
+import com.ichi2.anki.verticalreader.EpubLibrary
+import com.ichi2.anki.verticalreader.EpubReader
 import com.ichi2.anki.widgets.DeckAdapter
 import com.ichi2.anki.widgets.DeckHierarchyLinesDecoration
 import com.ichi2.anki.worker.SyncMediaWorker
@@ -228,16 +234,20 @@ import com.ichi2.utils.VersionUtils
 import com.ichi2.utils.configureView
 import com.ichi2.utils.customView
 import com.ichi2.utils.isRtl
+import com.ichi2.utils.message
+import com.ichi2.utils.negativeButton
 import com.ichi2.utils.positiveButton
 import com.ichi2.utils.show
 import com.ichi2.utils.showDialogIfWebViewOutdated
 import com.ichi2.utils.title
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import net.ankiweb.rsdroid.Translations
 import timber.log.Timber
 import java.io.File
@@ -371,6 +381,18 @@ open class DeckPicker :
                 processReviewResults(it.resultCode)
             },
         )
+
+    // フォーク独自機能：EPUB ライブラリ（デッキリストの末尾に本を並べる）
+    private val epubBookAdapter =
+        EpubBookAdapter(
+            onBookSelected = { book -> openEpubBook(book) },
+            onBookContextRequested = { book -> showEpubBookDeleteDialog(book) },
+        )
+
+    private val epubImportPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importEpubBook(uri)
+        }
 
     private val showNewVersionInfoLauncher =
         registerForActivityResult(
@@ -596,7 +618,11 @@ open class DeckPicker :
             )
         // The first list may arrive after RecyclerView restores its view hierarchy.
         deckListAdapter.stateRestorationPolicy = RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY
-        deckPickerBinding.decks.adapter = deckListAdapter
+        // フォーク独自機能：デッキの後ろに EPUB ライブラリを連結し、同じリストに並べる
+        val deckAndBookAdapter = ConcatAdapter(deckListAdapter, epubBookAdapter)
+        deckAndBookAdapter.stateRestorationPolicy = RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY
+        deckPickerBinding.decks.adapter = deckAndBookAdapter
+        refreshEpubBooks()
         if (bottomNavigationEnabled) {
             deckPickerBinding.decks.addItemDecoration(
                 DeckHierarchyLinesDecoration(this, deckListAdapter),
@@ -1549,6 +1575,11 @@ open class DeckPicker :
                 showImportDialog()
                 return true
             }
+            R.id.action_import_epub -> {
+                Timber.i("DeckPicker:: EPUB import button pressed")
+                epubImportPicker.launch(arrayOf("application/epub+zip", "application/octet-stream"))
+                return true
+            }
             R.id.action_check_database -> {
                 Timber.i("DeckPicker:: Check database button pressed")
                 showDatabaseErrorDialog(DatabaseErrorDialogType.DIALOG_CONFIRM_DATABASE_CHECK)
@@ -1641,6 +1672,8 @@ open class DeckPicker :
             refreshState()
         }
         viewModel.onScreenResumed()
+        // フォーク独自機能：読書位置などが変わっている可能性があるため EPUB ライブラリを再読込する
+        refreshEpubBooks()
         message?.let { dialogHandler.sendStoredMessage(it) }
     }
 
@@ -2496,6 +2529,59 @@ open class DeckPicker :
     private fun openReviewer() {
         Timber.i("Opening Reviewer")
         reviewLauncher.navigate(ReviewDeckDestination.CurrentDeck)
+    }
+
+    /** EPUB ライブラリの表示を最新の状態にする（フォーク独自機能）。 */
+    private fun refreshEpubBooks() {
+        epubBookAdapter.submit(EpubLibrary.listBooks(this))
+    }
+
+    /** 選択された EPUB をライブラリへインポートする（フォーク独自機能）。 */
+    private fun importEpubBook(uri: Uri) {
+        lifecycleScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { EpubLibrary.importBook(this@DeckPicker, uri) }
+            }.fold(
+                onSuccess = {
+                    refreshEpubBooks()
+                    showThemedToast(this@DeckPicker, getString(R.string.vertical_typeset_epub_imported), false)
+                },
+                onFailure = { error ->
+                    Timber.w(error, "EPUB: failed to import %s", uri)
+                    showThemedToast(
+                        this@DeckPicker,
+                        getString(
+                            if (error is EpubReader.DrmException) {
+                                R.string.vertical_typeset_epub_error_drm
+                            } else {
+                                R.string.vertical_typeset_epub_error_parse
+                            },
+                        ),
+                        false,
+                    )
+                },
+            )
+        }
+    }
+
+    /** ライブラリの本を学習画面（新レビュアー）で開く（フォーク独自機能）。 */
+    private fun openEpubBook(book: EpubLibrary.LibraryBook) {
+        Timber.i("DeckPicker:: Opening EPUB book %s", book.bookId)
+        startActivity(ReviewerFragment.getIntent(this, book.bookId))
+    }
+
+    /** 本の長押し：確認のうえライブラリから削除する（フォーク独自機能）。 */
+    private fun showEpubBookDeleteDialog(book: EpubLibrary.LibraryBook) {
+        AlertDialog.Builder(this).show {
+            title(text = book.title)
+            message(text = getString(R.string.vertical_typeset_epub_delete_message, book.title))
+            negativeButton(CommonString.dialog_cancel)
+            positiveButton(R.string.vertical_typeset_epub_delete) {
+                EpubLibrary.removeBook(this@DeckPicker, book.bookId)
+                refreshEpubBooks()
+                showThemedToast(this@DeckPicker, getString(R.string.vertical_typeset_epub_deleted), false)
+            }
+        }
     }
 
     private fun createSubDeckDialog(did: DeckId) {

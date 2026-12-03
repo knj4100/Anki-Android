@@ -62,6 +62,11 @@
     <item
         android:id="@+id/action_import"
         android:menuCategory="secondary"/>
+    <!-- フォーク独自機能：EPUB ライブラリへのインポート -->
+    <item
+        android:id="@+id/action_import_epub"
+        android:menuCategory="secondary"
+        android:title="@string/vertical_typeset_epub_import"/>
     <item
         android:id="@+id/action_export_collection"
         android:menuCategory="secondary" />
