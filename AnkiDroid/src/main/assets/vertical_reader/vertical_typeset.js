@@ -201,6 +201,18 @@
           ]);
         } catch (e) { /* 端末フォントで継続 */ }
         var height = view.flow.clientHeight;
+        if (VERTICAL) {
+          // 縦書きの安全マージン：エンジンはグリフのフレームが渡した高さに
+          // 収まるよう列を組むが、実際の描画は baseline（frame の上端 +
+          // fontSize - 0.12em。0.12 はエンジン内蔵の descent 比率）から
+          // フォントの実メトリクスで描かれる。同梱フォントの descent は
+          // 0.288em あるため描画下端はフレーム下端を超え、約物でフレームが
+          // 半分に詰まる列末では超過は最大で約 0.67em に達する。フロー高さ
+          // いっぱいに組むと、その超過分が #vr-flow の下端で切れてしまう
+          // （実測：余裕が約 2.7px しかない）。渡す高さから fontSize * 0.75
+          // を差し引き、描画全体が組版領域内に収まるようにする。
+          height = Math.max(0, height - Math.ceil(CONFIG.fontSize * 0.75));
+        }
         var width = view.flow.clientWidth;
         var successes = 0;
         view.blocks.forEach(function (block) {

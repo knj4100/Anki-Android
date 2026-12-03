@@ -27,6 +27,14 @@
   height: 100%;
   box-sizing: border-box;
 }
+/* スクロールバーは、スクロール可能な場合でも表示しない
+   （スクロール自体は従来どおり効く）。 */
+#vr-flow {
+  scrollbar-width: none;
+}
+#vr-flow::-webkit-scrollbar {
+  display: none;
+}
 .vr-wrap {
   height: 100%;
   /* 表裏・カード切替時のフェード（JS が opacity を 0→1 に切り替える） */
@@ -129,6 +137,11 @@ html.vr-active body {
 }
 html.vr-active body {
   overflow: hidden;
+  /* backend の reviewer.css が body { margin: 20px } を指定しているため、
+     高さ 100% チェーン（html/body/#qa/#vr-back）全体が 20px 下へずれ、
+     組版領域の下側の余白が設計値（--vr-pad-y）より 20px 細くなって
+     いた。組版中は margin を消し、上下の余白を設計どおりにする。 */
+  margin: 0;
 }
 html.vr-active #qa {
   height: 100%;
