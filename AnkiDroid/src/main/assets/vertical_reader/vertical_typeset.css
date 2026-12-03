@@ -29,6 +29,8 @@
 }
 .vr-wrap {
   height: 100%;
+  /* 表裏・カード切替時のフェード（JS が opacity を 0→1 に切り替える） */
+  transition: opacity 160ms ease-out;
 }
 .vr-block {
   position: relative;
@@ -55,11 +57,14 @@
 
 /* 縦書き：ブロックは右から左へ並ぶ（DOM順＝表→区切り線→裏）。
    従来レビュアー（html が rtl）では flex-direction: row、
-   新レビュアー（ラップは ltr）では row-reverse で同じ見た目にする。 */
+   新レビュアー（ラップは ltr）では row-reverse で同じ見た目にする。
+   段落ブロックの間隔（column-gap）より、表／裏の区切り線まわりの
+   間隔（gap＋divider の margin）が明確に広くなるようにしてある。 */
 #vr-flow.vr-vertical .vr-wrap {
   display: flex;
   width: max-content;
   min-width: 100%;
+  column-gap: 26px;
 }
 .vr-env-classic #vr-flow.vr-vertical .vr-wrap {
   direction: rtl;
@@ -81,28 +86,30 @@
   flex: 0 0 auto;
   width: 1px;
   align-self: stretch;
-  margin: 0 6px;
+  margin: 0 16px;
   background: currentColor;
   opacity: 0.35;
 }
 
-/* 横書き：ブロックは上から下へ並ぶ */
+/* 横書き：ブロックは上から下へ並ぶ。段落間隔より区切り線の
+   前後の間隔を広く取る。 */
 #vr-flow.vr-horizontal .vr-wrap {
   display: block;
   height: auto;
 }
 #vr-flow.vr-horizontal .vr-block {
   width: 100%;
+  margin-bottom: 20px;
 }
 #vr-flow.vr-horizontal .vr-divider {
   height: 1px;
-  margin: 10px 0;
+  margin: 30px 0 34px;
   background: currentColor;
   opacity: 0.35;
 }
 
 /* 環境差：従来レビュアーはページ（WebView）自体をスクロールさせ、
-   新レビュアーは組版コンテナの内側をスクロールさせる。 */
+   新レビュアーは組版コンテナの内側だけをスクロールさせる。 */
 .vr-env-classic.vr-mode-vertical {
   width: max-content;
   min-width: 100%;
@@ -113,15 +120,37 @@
 .vr-env-classic #vr-flow {
   overflow: visible;
 }
+
+/* 新レビュアー：組版コンテナはカード表示領域（画面）にぴったり合わせ、
+   スクロールはテキスト部分の中だけ（縦書き＝横、横書き＝縦）。 */
+html.vr-active,
+html.vr-active body {
+  height: 100%;
+}
+html.vr-active body {
+  overflow: hidden;
+}
+html.vr-active #qa {
+  height: 100%;
+}
+#vr-back.vr-env-new {
+  height: 100%;
+}
 .vr-env-new #vr-flow.vr-vertical {
   overflow-x: auto;
+  overflow-y: hidden;
   direction: rtl;
 }
 .vr-env-new #vr-flow.vr-horizontal {
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
-/* 新レビュアー：組版中は元のカード内容を隠す（DOM は残す） */
+/* 新レビュアー：元のカード内容は #vr-source（hidden 属性）へ移して隠す。
+   CSS でも保険として、組版中は #vr-back 以外の直下要素を表示しない。 */
+#vr-source {
+  display: none !important;
+}
 #qa.vr-on > :not(#vr-back) {
   display: none !important;
 }

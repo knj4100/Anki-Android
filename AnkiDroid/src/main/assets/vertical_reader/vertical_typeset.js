@@ -7,10 +7,15 @@
 // - 従来レビュアー: #content があり、カードごとにページが読み直される。1回だけ組版する。
 //   スクロールはページ（WebView）自体に任せ、縦書きでは文書を rtl にして
 //   右端起点にする（通常の横長カードと同じスクロール／ジェスチャー挙動になる）。
-// - 新レビュアー: #qa があり、内容は JS で差し替えられる。#qa の childList を
-//   MutationObserver で監視し、差し替えのたびに組み直す。スクロールは
-//   組版コンテナの内側で完結させ、新レビュアーのジェスチャー判定
-//   （getScrollDirection）にスクロール可能要素として認識させる。
+// - 新レビュアー: #qa があり、内容は JS で差し替えられる。元の内容は自前の
+//   非表示要素（#vr-source）へ移し、#qa の可視要素は組版ビューだけにする
+//   （元内容と組版結果の重複表示を防ぐ）。#qa の childList を MutationObserver
+//   で監視し、差し替えのたびに組み直す。スクロールは組版コンテナの内側だけで
+//   完結させ、新レビュアーのジェスチャー判定（getScrollDirection）に
+//   スクロール可能要素として認識させる。
+//
+// 学習中の設定変更: Kotlin 側（新レビュアーのメニュー）が
+// window.__vrApplyConfig(部分設定) を呼ぶと、表示中のカードへ即時再適用する。
 (function () {
   'use strict';
 
@@ -23,22 +28,26 @@
       lineHeightScale: 2.0,
       letterSpacing: 0.5,
       paddingY: 32,
-      paddingX: 24
+      paddingX: 24,
+      dividesByWords: false
     },
     window.__vrConfig || {}
   );
 
-  if (CONFIG.mode !== 'vertical' && CONFIG.mode !== 'horizontal') return;
   var VERTICAL = CONFIG.mode === 'vertical';
+  var ENABLED = CONFIG.mode === 'vertical' || CONFIG.mode === 'horizontal';
 
   // CSS 変数へ設定を反映する（余白・フォント・文字サイズ・行間・文字間）
-  var rootStyle = document.documentElement.style;
-  rootStyle.setProperty('--vr-pad-y', CONFIG.paddingY + 'px');
-  rootStyle.setProperty('--vr-pad-x', CONFIG.paddingX + 'px');
-  rootStyle.setProperty('--vr-font-family', CONFIG.fontFamily);
-  rootStyle.setProperty('--vr-font-size', CONFIG.fontSize + 'px');
-  rootStyle.setProperty('--vr-line-height', String(CONFIG.lineHeightScale));
-  rootStyle.setProperty('--vr-letter-spacing', CONFIG.letterSpacing + 'px');
+  function applyCssVars() {
+    var rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--vr-pad-y', CONFIG.paddingY + 'px');
+    rootStyle.setProperty('--vr-pad-x', CONFIG.paddingX + 'px');
+    rootStyle.setProperty('--vr-font-family', CONFIG.fontFamily);
+    rootStyle.setProperty('--vr-font-size', CONFIG.fontSize + 'px');
+    rootStyle.setProperty('--vr-line-height', String(CONFIG.lineHeightScale));
+    rootStyle.setProperty('--vr-letter-spacing', CONFIG.letterSpacing + 'px');
+  }
+  applyCssVars();
 
   // 組版対象外とする要素（見つかったら通常表示にフォールバック）
   var BLOCKING_SELECTOR = [
@@ -82,18 +91,26 @@
     var clone = source.cloneNode(true);
     var own = clone.querySelector('#vr-back');
     if (own) own.remove();
+    var ownSource = clone.querySelector('#vr-source');
+    if (ownSource) ownSource.remove();
     return !!clone.querySelector(BLOCKING_SELECTOR);
   }
 
-  // テキストを表／裏のブロックに分ける。区切りがなければ1ブロック。
-  function splitBlocks(text) {
+  // テキストを「表／裏のグループ × 段落」に分ける。
+  // 区切り（センチネル）がなければグループは1つ。段落は空行で区切る。
+  function splitGroups(text) {
+    var groups = [];
     var parts = text.split(ANSWER_SENTINEL);
-    var blocks = [];
     for (var i = 0; i < parts.length; i++) {
-      var t = parts[i].trim();
-      if (t) blocks.push(t);
+      var paras = [];
+      var rawParas = parts[i].split(/\n{2,}/);
+      for (var j = 0; j < rawParas.length; j++) {
+        var t = rawParas[j].trim();
+        if (t) paras.push(t);
+      }
+      if (paras.length) groups.push(paras);
     }
-    return blocks;
+    return groups;
   }
 
   var mountStoneText = null;
@@ -110,7 +127,7 @@
       });
   }
 
-  // 1ブロック分の DOM（フォールバック表示＋エンジン描画先）
+  // 1段落分の DOM（フォールバック表示＋エンジン描画先）
   function buildBlock(text) {
     var blockEl = document.createElement('div');
     blockEl.className = 'vr-block';
@@ -153,7 +170,13 @@
     wrap.className = 'vr-wrap';
     flow.appendChild(wrap);
     back.appendChild(flow);
-    return { back: back, flow: flow, wrap: wrap, blocks: [], renderQueued: false };
+    return { back: back, flow: flow, wrap: wrap, blocks: [], groups: [], renderQueued: false };
+  }
+
+  // モード切替時にビューのクラス（方向）を現在の設定へ合わせる
+  function syncViewMode(view) {
+    view.back.className = view.back.className.replace(/vr-mode-(vertical|horizontal)/, VERTICAL ? 'vr-mode-vertical' : 'vr-mode-horizontal');
+    view.flow.className = VERTICAL ? 'vr-vertical' : 'vr-horizontal';
   }
 
   function renderView(view) {
@@ -163,6 +186,7 @@
       view.renderQueued = false;
       if (!mountStoneText) {
         view.blocks.forEach(showFallback);
+        view.wrap.style.opacity = '1';
         return;
       }
       var sample = view.blocks.map(function (b) { return b.text; }).join('').slice(0, 200);
@@ -184,7 +208,7 @@
           fonts: { japanese: { family: CONFIG.fontFamily }, latin: { family: CONFIG.fontFamily } },
           kinsoku: true,
           punctuationMode: 'stone',
-          dividesByWords: false,
+          dividesByWords: !!CONFIG.dividesByWords,
           allowsTateChuYoko: true
         };
         try {
@@ -207,23 +231,29 @@
       } else {
         view.flow.scrollTop = 0;
       }
+      // 表裏・カード切替時のフェードイン（CSS transition 前提）
+      view.wrap.style.opacity = '1';
     });
   }
 
-  // ブロック群を組み立て直す（区切りがあれば間に区切り線を入れる）
-  function setBlocks(view, texts) {
+  // グループ群を組み立て直す（グループ間にだけ区切り線を入れる）
+  function setBlocks(view, groups) {
     view.blocks.forEach(destroyBlock);
     view.blocks = [];
+    view.groups = groups;
     view.wrap.replaceChildren();
-    texts.forEach(function (text, index) {
-      if (index > 0) {
+    view.wrap.style.opacity = '0';
+    groups.forEach(function (paras, groupIndex) {
+      if (groupIndex > 0) {
         var divider = document.createElement('div');
         divider.className = 'vr-divider';
         view.wrap.appendChild(divider);
       }
-      var block = buildBlock(text);
-      view.blocks.push(block);
-      view.wrap.appendChild(block.el);
+      paras.forEach(function (text) {
+        var block = buildBlock(text);
+        view.blocks.push(block);
+        view.wrap.appendChild(block.el);
+      });
     });
     renderView(view);
   }
@@ -231,9 +261,9 @@
   // ---- 従来レビュアー（#content、カードごとにページ再読込） ----
   function initClassic(content) {
     var inner = content.querySelector('#qa') || content;
-    if (hasBlockingContent(inner)) return;
-    var texts = splitBlocks(extractText(inner));
-    if (!texts.length) return;
+    if (hasBlockingContent(inner)) return null;
+    var groups = splitGroups(extractText(inner));
+    if (!groups.length) return null;
     var view = createView('vr-env-classic');
     content.style.display = 'none';
     content.parentNode.insertBefore(view.back, content.nextSibling);
@@ -241,17 +271,15 @@
       // 文書を rtl にし、ページスクロールの起点を右端にする
       document.documentElement.dir = 'rtl';
     }
-    setBlocks(view, texts);
+    setBlocks(view, groups);
     window.addEventListener('resize', function () { renderView(view); });
     renderView(view);
+    return view;
   }
 
   // ---- 新レビュアー（#qa、内容は JS で差し替え） ----
-  function signatureOf(qa) {
-    var clone = qa.cloneNode(true);
-    var own = clone.querySelector('#vr-back');
-    if (own) own.remove();
-    var html = clone.innerHTML;
+  function signatureOf(el) {
+    var html = el.innerHTML;
     var hash = 0;
     for (var i = 0; i < html.length; i++) {
       hash = (hash * 31 + html.charCodeAt(i)) | 0;
@@ -261,7 +289,35 @@
 
   function initNew(qa) {
     var view = null;
+    var source = null;
     var signature = null;
+    var mutating = false;
+
+    function ensureSource() {
+      source = qa.querySelector('#vr-source');
+      if (!source) {
+        source = document.createElement('div');
+        source.id = 'vr-source';
+        source.hidden = true;
+        qa.appendChild(source);
+      }
+      return source;
+    }
+
+    // #qa 直下にある元の内容ノードを #vr-source へ移す。
+    // reviewer.js の差し替え（innerHTML 再設定）で自前要素ごと消えた場合は
+    // 作り直してから移す。追記（裏面など）されたノードも順序どおりに移る。
+    function collectOriginalNodes() {
+      ensureSource();
+      mutating = true;
+      var nodes = Array.prototype.slice.call(qa.childNodes);
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (n.id === 'vr-back' || n.id === 'vr-source') continue;
+        source.appendChild(n);
+      }
+      mutating = false;
+    }
 
     function teardown() {
       if (view) {
@@ -269,34 +325,48 @@
         view.back.remove();
         view = null;
       }
+      if (source) {
+        // 元の内容を #qa 直下へ戻してから自前要素を取り除く
+        mutating = true;
+        while (source.firstChild) {
+          qa.insertBefore(source.firstChild, source);
+        }
+        source.remove();
+        source = null;
+        mutating = false;
+      }
+      signature = null;
       qa.classList.remove('vr-on');
+      document.documentElement.classList.remove('vr-active');
     }
 
     function check() {
-      var sig = signatureOf(qa);
-      if (sig === signature) return;
+      if (!ENABLED) {
+        teardown();
+        return;
+      }
+      collectOriginalNodes();
+      var sig = signatureOf(source);
+      if (sig === signature && view) return;
       signature = sig;
-      if (hasBlockingContent(qa)) {
+      if (hasBlockingContent(source)) {
         teardown();
         return;
       }
-      var texts = splitBlocks(extractText(qa));
-      if (!texts.length) {
+      var groups = splitGroups(extractText(source));
+      if (!groups.length) {
         teardown();
         return;
-      }
-      // 内容の差し替え（innerHTML の再設定）で自前コンテナごと消えている
-      // ことがある。その場合は破棄して作り直す。
-      if (view && !qa.contains(view.back)) {
-        view.blocks.forEach(destroyBlock);
-        view = null;
       }
       if (!view) {
         view = createView('vr-env-new');
         qa.appendChild(view.back);
+      } else {
+        syncViewMode(view);
       }
       qa.classList.add('vr-on');
-      setBlocks(view, texts);
+      document.documentElement.classList.add('vr-active');
+      setBlocks(view, groups);
       renderView(view);
     }
 
@@ -304,28 +374,45 @@
       if (view) renderView(view);
     });
 
-    var observer = new MutationObserver(function (mutations) {
-      for (var i = 0; i < mutations.length; i++) {
-        var nodes = Array.prototype.slice.call(mutations[i].addedNodes)
-          .concat(Array.prototype.slice.call(mutations[i].removedNodes));
-        var onlyOwn = nodes.length > 0 && nodes.every(function (n) { return n.id === 'vr-back'; });
-        if (!onlyOwn) {
-          check();
-          return;
-        }
-      }
+    var observer = new MutationObserver(function () {
+      if (mutating) return;
+      check();
     });
     observer.observe(qa, { childList: true });
     check();
+
+    return {
+      reapply: function () {
+        // 設定変更時：現在の内容を新しい設定で組み直す
+        signature = null;
+        if (view) syncViewMode(view);
+        check();
+        if (view) renderView(view);
+      }
+    };
   }
 
   var engineReady = loadEngine();
+  var newEnv = null;
+
+  // 学習中の設定変更フック（Kotlin 側のメニューから呼ばれる）。
+  // 部分設定を受け取り、CSS変数と組版へ即時反映する。
+  window.__vrApplyConfig = function (partial) {
+    if (!partial) return;
+    Object.assign(CONFIG, partial);
+    VERTICAL = CONFIG.mode === 'vertical';
+    ENABLED = CONFIG.mode === 'vertical' || CONFIG.mode === 'horizontal';
+    applyCssVars();
+    if (newEnv) newEnv.reapply();
+  };
 
   var content = document.getElementById('content');
   var qa = document.getElementById('qa');
   if (content) {
-    engineReady.then(function () { initClassic(content); });
+    if (ENABLED) {
+      engineReady.then(function () { initClassic(content); });
+    }
   } else if (qa) {
-    engineReady.then(function () { initNew(qa); });
+    engineReady.then(function () { newEnv = initNew(qa); });
   }
 })();
