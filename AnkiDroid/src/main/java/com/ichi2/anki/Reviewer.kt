@@ -74,6 +74,7 @@ import com.ichi2.anki.CollectionManager.TR
 import com.ichi2.anki.CollectionManager.withCol
 import com.ichi2.anki.Whiteboard.Companion.createInstance
 import com.ichi2.anki.Whiteboard.OnPaintColorChangeListener
+import com.ichi2.anki.backend.stripHTMLAndSpecialFields
 import com.ichi2.anki.cardviewer.Gesture
 import com.ichi2.anki.cardviewer.ViewerCommand
 import com.ichi2.anki.common.annotations.NeedsTest
@@ -138,6 +139,7 @@ import com.ichi2.anki.utils.ext.getLongOrNull
 import com.ichi2.anki.utils.ext.setUserFlagForCards
 import com.ichi2.anki.utils.ext.showDialogFragment
 import com.ichi2.anki.utils.remainingTime
+import com.ichi2.anki.verticalreader.VerticalReaderActivity
 import com.ichi2.themes.Themes
 import com.ichi2.themes.Themes.currentTheme
 import com.ichi2.utils.Permissions.canRecordAudio
@@ -885,6 +887,10 @@ open class Reviewer :
                 Timber.i("Card Viewer:: Card Info")
                 openCardInfo()
             }
+            R.id.action_vertical_reader -> {
+                Timber.i("Reviewer:: Vertical reader button pressed")
+                openVerticalReader()
+            }
             R.id.action_previous_card_info -> {
                 Timber.i("Card Viewer:: Previous Card Info")
                 openPreviousCardInfo()
@@ -1144,6 +1150,22 @@ open class Reviewer :
     }
 
     @NeedsTest("Starting animation from swipe is inverse to the finishing one")
+    /**
+     * 現在表示中のカード面（表／裏）のプレーンテキストを縦書きリーダーで開く。
+     * レビュー自体の状態は変更しない。
+     */
+    private fun openVerticalReader() {
+        val card = currentCard ?: return
+        val html =
+            if (displayAnswer) {
+                card.answer(getColUnsafe)
+            } else {
+                card.question(getColUnsafe, true)
+            }
+        val text = stripHTMLAndSpecialFields(html).trim()
+        startActivity(VerticalReaderActivity.getIntent(this, text))
+    }
+
     protected fun openCardInfo(fromGesture: Gesture? = null) {
         if (currentCard == null) {
             showSnackbar(getString(CommonString.multimedia_editor_something_wrong), Snackbar.LENGTH_SHORT)

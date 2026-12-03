@@ -254,4 +254,8 @@
         android:icon="@drawable/user_action_9"
         android:title="@string/user_action_9"
         />
+    <item
+        android:id="@+id/action_vertical_reader"
+        android:title="@string/vertical_reader_title"
+        ankidroid:showAsAction="never"/>
 </menu>
