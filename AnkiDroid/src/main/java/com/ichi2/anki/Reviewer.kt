@@ -74,7 +74,6 @@ import com.ichi2.anki.CollectionManager.TR
 import com.ichi2.anki.CollectionManager.withCol
 import com.ichi2.anki.Whiteboard.Companion.createInstance
 import com.ichi2.anki.Whiteboard.OnPaintColorChangeListener
-import com.ichi2.anki.backend.stripHTMLAndSpecialFields
 import com.ichi2.anki.cardviewer.Gesture
 import com.ichi2.anki.cardviewer.ViewerCommand
 import com.ichi2.anki.common.annotations.NeedsTest
@@ -139,7 +138,7 @@ import com.ichi2.anki.utils.ext.getLongOrNull
 import com.ichi2.anki.utils.ext.setUserFlagForCards
 import com.ichi2.anki.utils.ext.showDialogFragment
 import com.ichi2.anki.utils.remainingTime
-import com.ichi2.anki.verticalreader.VerticalReaderActivity
+import com.ichi2.anki.verticalreader.VerticalTypeset
 import com.ichi2.themes.Themes
 import com.ichi2.themes.Themes.currentTheme
 import com.ichi2.utils.Permissions.canRecordAudio
@@ -887,9 +886,9 @@ open class Reviewer :
                 Timber.i("Card Viewer:: Card Info")
                 openCardInfo()
             }
-            R.id.action_vertical_reader -> {
-                Timber.i("Reviewer:: Vertical reader button pressed")
-                openVerticalReader()
+            R.id.action_vertical_typeset -> {
+                Timber.i("Reviewer:: Vertical typeset toggle pressed")
+                toggleVerticalTypeset(item)
             }
             R.id.action_previous_card_info -> {
                 Timber.i("Card Viewer:: Previous Card Info")
@@ -1150,19 +1149,18 @@ open class Reviewer :
     }
 
     /**
-     * 現在表示中のカード面（表／裏）のプレーンテキストを縦書きリーダーで開く。
-     * レビュー自体の状態は変更しない。
+     * カード表示エリアの縦書き組版の ON/OFF を切り替え、表示中の面をその場で描き直す。
+     * レビュー自体の状態（表示中のカードや面）は変更しない。
      */
-    private fun openVerticalReader() {
-        val card = currentCard ?: return
-        val html =
-            if (displayAnswer) {
-                card.answer(getColUnsafe)
-            } else {
-                card.question(getColUnsafe, true)
-            }
-        val text = stripHTMLAndSpecialFields(html).trim()
-        startActivity(VerticalReaderActivity.getIntent(this, text))
+    private fun toggleVerticalTypeset(item: MenuItem) {
+        val enabled = !VerticalTypeset.isEnabled(this)
+        VerticalTypeset.setEnabled(this, enabled)
+        item.isChecked = enabled
+        if (displayAnswer) {
+            displayCardAnswer()
+        } else {
+            displayCardQuestion()
+        }
     }
 
     @NeedsTest("Starting animation from swipe is inverse to the finishing one")
@@ -1197,6 +1195,7 @@ open class Reviewer :
         Timber.d("onCreateOptionsMenu()")
         // NOTE: This is called every time a new question is shown via invalidate options menu
         menuInflater.inflate(R.menu.reviewer, menu)
+        menu.findItem(R.id.action_vertical_typeset)?.isChecked = VerticalTypeset.isEnabled(this)
         menu.findItem(R.id.action_flag).subMenu?.let { subMenu -> setupFlags(subMenu) }
         displayIcons(menu)
         actionButtons.setCustomButtonsStatus(menu)

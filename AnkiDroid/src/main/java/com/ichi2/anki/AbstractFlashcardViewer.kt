@@ -155,6 +155,7 @@ import com.ichi2.anki.utils.OnlyOnce.Method.ANSWER_CARD
 import com.ichi2.anki.utils.OnlyOnce.preventSimultaneousExecutions
 import com.ichi2.anki.utils.ext.isTouchWithinBounds
 import com.ichi2.anki.utils.ext.showDialogFragment
+import com.ichi2.anki.verticalreader.VerticalTypeset
 import com.ichi2.themes.Themes
 import com.ichi2.ui.FixedEditText
 import com.ichi2.utils.Stopwatch
@@ -1571,9 +1572,17 @@ abstract class AbstractFlashcardViewer :
     ) {
         if (card != null) {
             card.settings.mediaPlaybackRequiresUserGesture = cardMediaPlayer.config?.autoplay != true
+            // 縦書き組版が有効なときは、カードHTMLに組版用スクリプトを差し込んでから読み込む。
+            // スクリプト側で対象外のカード（画像・音声等）は通常表示のままにされる。
+            val htmlToLoad =
+                if (VerticalTypeset.isEnabled(this)) {
+                    VerticalTypeset.injectHtml(this, content)
+                } else {
+                    content
+                }
             card.loadDataWithBaseURL(
                 PostRequestBridge.BASE_URL,
-                content,
+                htmlToLoad,
                 "text/html",
                 null,
                 null,
