@@ -1,25 +1,51 @@
 #!/usr/bin/env bash
-# エミュレータ上で APK をインストールし、サンプルデッキを取り込んで
+# エミュレータ上で APK をインストールし、サンプルコレクションを事前配置して
 # レビュー画面（表面／裏面）のスクリーンショットを撮る。
 # reactivecircus/android-emulator-runner の script から実行される前提。
+#
+# 前回（run 47009939393）の失敗分析に基づく作り替え：
+# - 前回は UI ダンプ全45ステップがランチャー画面で、アプリが一度も起動して
+#   いなかった。原因は (1) 起動に使った VIEW intent が失敗しても終了コード
+#   0 を返すためフォールバックが発動しなかった、(2) パッケージ名が
+#   com.ichi2.anki で誤っていた（debug ビルドは applicationIdSuffix で
+#   com.ichi2.anki.debug になる）。
+# - 今回の方針：
+#   * 起動は IntentHandler をコンポーネント明示で行い、UI ダンプで
+#     アプリが前面にいることを検証してから次へ進む。
+#   * コレクションは .apkg のインポート UI を使わず、collection.anki2 を
+#     既定のコレクション置き場（アプリ専用外部フォルダ配下の AnkiDroid/）
+#     へ初回起動前に直接配置する。
+#   * 各段階で UI ダンプを取り、想定テキストの有無を確認しながら進む。
 set -u
 cd "$(dirname "$0")/../.."
 
-PKG=com.ichi2.anki
+PKG=com.ichi2.anki.debug
+MAIN="$PKG/com.ichi2.anki.IntentHandler"
+COLL_DIR="/sdcard/Android/data/$PKG/files/AnkiDroid"
 OUT=screenshots
 DBG=emulator-debug
 mkdir -p "$OUT" "$DBG"
 
+log() { echo "[shot] $*"; }
+
 APK=$(ls AnkiDroid/build/outputs/apk/full/debug/*x86_64*debug.apk | head -1)
-echo "Installing: $APK"
-adb install -r "$APK" || { echo "INSTALL_FAILED"; exit 1; }
+log "Installing: $APK"
+adb install -r "$APK" || { log "INSTALL_FAILED"; exit 1; }
 
 adb shell settings put global window_animation_scale 0 || true
 adb shell settings put global transition_animation_scale 0 || true
 adb shell settings put global animator_duration_scale 0 || true
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS || true
+adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
 
-adb push sample.apkg /sdcard/Download/sample.apkg
+# --- コレクションを事前配置（.apkg は zip。中身の collection.anki2 を取り出す） ---
+rm -rf seed && mkdir -p seed
+python3 -c "import zipfile; zipfile.ZipFile('sample.apkg').extract('collection.anki2', 'seed')" \
+  || { log "APKG_EXTRACT_FAILED"; exit 1; }
+adb shell mkdir -p "$COLL_DIR" || true
+adb push seed/collection.anki2 "$COLL_DIR/collection.anki2" \
+  || { log "SEED_FAILED"; exit 1; }
+log "Seeded collection into $COLL_DIR"
 
 dump_ui() {
   adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1
@@ -28,26 +54,41 @@ dump_ui() {
 tap_match() {
   local xy
   xy=$(python3 tools/vertical-reader/tap_text.py "$DBG/ui.xml" "$@") || return 1
-  echo "TAP [$*] -> $xy"
+  log "TAP [$*] -> $xy"
   adb shell input tap $xy
   sleep 2
 }
 ui_has() {
   python3 tools/vertical-reader/tap_text.py "$DBG/ui.xml" "$1" >/dev/null 2>&1
 }
+in_app() {
+  grep -q "package=\"$PKG\"" "$DBG/ui.xml" 2>/dev/null
+}
 
-# インポート intent でアプリを起動する（失敗したら通常起動に切り替え）
-adb shell am start -a android.intent.action.VIEW \
-  -d file:///sdcard/Download/sample.apkg -t '*/*' || \
-  adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1
+# --- 起動（コンポーネント明示）し、アプリ画面に入れたか検証する ---
+adb shell am start -W -n "$MAIN" || true
+sleep 3
+dump_ui
+if ! in_app; then
+  log "Explicit start did not foreground the app; trying monkey"
+  adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 || true
+  sleep 3
+  dump_ui
+fi
+if ! in_app; then
+  log "APP_DID_NOT_LAUNCH"
+  adb shell dumpsys activity activities > "$DBG/activities.txt" 2>/dev/null || true
+  exit 1
+fi
+log "App is in foreground"
 
-# 初回起動フロー／インポート確認／デッキ一覧を、表示テキストを見ながら進める
+# --- 段階を踏んでレビュー画面へ（イントロ→デッキ一覧→レビュー） ---
 REACHED=""
-for i in $(seq 1 45); do
+for i in $(seq 1 40); do
   dump_ui
   cp "$DBG/ui.xml" "$DBG/ui_step_$i.xml" 2>/dev/null || true
   if ui_has "Show Answer" || ui_has "解答を表示"; then
-    echo "Reviewer (question side) reached at step $i"
+    log "Reviewer (question side) reached at step $i"
     REACHED="front"
     break
   fi
@@ -55,26 +96,27 @@ for i in $(seq 1 45); do
     tap_match "Vertical Sample"
     continue
   fi
-  tap_match "Import" "インポート" "Add" "追加" \
-    "Get started" "Continue" "Continue without" "OK" "Allow" "許可" \
+  tap_match "Get started" "Study" "Import" "インポート" \
+    "Grant permission" "Continue" "OK" "Allow" "許可" \
     "Don't allow" "許可しない" "Deny" "No thanks" "Not now" "Later" \
-    "Skip" "Dismiss" "Close" "始める" "続ける" "あとで" "スキップ" || sleep 2
+    "Skip" "Dismiss" "Close" "続ける" "あとで" "スキップ" || sleep 2
 done
 
 if [ "$REACHED" = "front" ]; then
   sleep 3
   adb exec-out screencap -p > "$OUT/reviewer_front.png"
-  echo "Saved $OUT/reviewer_front.png"
+  log "Saved $OUT/reviewer_front.png"
   dump_ui
   if tap_match "Show Answer" "解答を表示"; then
     sleep 3
     adb exec-out screencap -p > "$OUT/reviewer_back.png"
-    echo "Saved $OUT/reviewer_back.png"
+    log "Saved $OUT/reviewer_back.png"
   else
-    echo "Show Answer button not found for back side"
+    log "Show Answer button not found for back side"
   fi
 else
-  echo "Reviewer was not reached"
+  log "Reviewer was not reached"
+  adb exec-out screencap -p > "$OUT/last_state.png" || true
 fi
 
 adb logcat -d -t 800 > "$DBG/logcat.txt" 2>/dev/null || true

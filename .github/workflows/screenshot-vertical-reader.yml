@@ -31,6 +31,19 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # APK ビルド workflow と同じ固定デバッグ署名でビルドする
+      - name: Restore fixed debug keystore
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/fixed-debug.keystore"
+            echo "DEBUG_KEYSTORE_PATH=$RUNNER_TEMP/fixed-debug.keystore" >> "$GITHUB_ENV"
+            echo "Fixed debug keystore restored."
+          else
+            echo "::warning::DEBUG_KEYSTORE_B64 secret is not set; falling back to ephemeral debug signing"
+          fi
+
       - name: Assemble debug APK
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
