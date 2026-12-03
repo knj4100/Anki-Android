@@ -1,0 +1,72 @@
+name: Screenshot Vertical Reader (fork)
+
+# フォーク独自の動作確認用 workflow。
+# ビルドした APK をエミュレータにインストールし、サンプルの段落カードで
+# レビュー画面を開いて、縦書き表示のスクリーンショットを撮影する。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_TOOL_OPTIONS: -Dkotlin.daemon.options=autoshutdownIdleSeconds=10
+
+jobs:
+  screenshot:
+    name: Emulator screenshot of vertical typesetting
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: "jetbrains"
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Assemble debug APK
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 35
+          retry_wait_seconds: 60
+          max_attempts: 3
+          command: ./gradlew :AnkiDroid:assembleFullDebug --stacktrace --daemon
+
+      - name: Generate sample deck (.apkg)
+        run: |
+          pip install genanki
+          python3 tools/vertical-reader/make_sample_apkg.py tools/vertical-reader/sample_cards.json sample.apkg
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run emulator and take screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -noaudio -no-boot-anim -netdelay none -netspeed full
+          script: bash tools/vertical-reader/emulator_screenshot.sh
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vertical-reader-screenshots
+          path: |
+            screenshots/
+            emulator-debug/
+          if-no-files-found: warn
