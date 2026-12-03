@@ -21,6 +21,7 @@
 
     <!-- EPUB（フォーク独自機能）：新レビュアーの中で開く読書機能 -->
     <string name="vertical_typeset_epub_open">EPUBを開く</string>
+    <string name="vertical_typeset_epub_loading">読み込み中…</string>
     <string name="vertical_typeset_epub_toc">目次</string>
     <string name="vertical_typeset_epub_toc_empty">目次はありません</string>
     <string name="vertical_typeset_epub_error_drm">このEPUBはDRMで保護されているため開けません</string>

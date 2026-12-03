@@ -18,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.VisibleForTesting
@@ -142,6 +143,18 @@ class ReviewerFragment :
     /** トップ画面（デッキリスト）から渡された、開くべきライブラリ本の ID。ページ読み込み完了後に消費する。 */
     private var pendingEpubBookId: String? = null
 
+    /**
+     * EPUB の読み込み中かどうか。読み込み中は不透明な覆いを出して
+     * 背後のカードを見せず、入力も通さない（供給完了で外れる）。
+     */
+    private var epubLoading = false
+
+    /** 読み込み中の EPUB がデッキリスト由来かどうか（戻る操作で画面ごと閉じる）。 */
+    private var epubLoadingFromDeckList = false
+
+    /** 読み込みの世代。キャンセルされた読み込みの結果を捨てるために使う。 */
+    private var epubLoadGeneration = 0
+
     private val epubPicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) loadEpub(uri)
@@ -208,6 +221,10 @@ class ReviewerFragment :
         pendingEpubBookId = requireActivity().intent.getStringExtra(EXTRA_EPUB_BOOK_ID)
         if (pendingEpubBookId != null) {
             requireActivity().intent.removeExtra(EXTRA_EPUB_BOOK_ID)
+            // 本の供給が終わるまで、背後で始まる学習セッションのカードを
+            // 見せないよう、最初から読み込み中表示で覆う
+            epubLoadingFromDeckList = true
+            showEpubLoading(EpubLibrary.titleFor(requireContext(), pendingEpubBookId!!))
         }
 
         binding.backButton.setOnClickListener {
@@ -215,6 +232,8 @@ class ReviewerFragment :
             // closeEpub が画面ごと閉じて一覧へ戻す）
             if (epubBook != null) {
                 closeEpub()
+            } else if (epubLoading) {
+                cancelEpubLoading()
             } else {
                 requireActivity().finish()
             }
@@ -227,6 +246,8 @@ class ReviewerFragment :
                 override fun handleOnBackPressed() {
                     if (epubBook != null) {
                         closeEpub()
+                    } else if (epubLoading) {
+                        cancelEpubLoading()
                     } else {
                         isEnabled = false
                         requireActivity().onBackPressedDispatcher.onBackPressed()
@@ -261,8 +282,8 @@ class ReviewerFragment :
             }.launchIn(viewScope)
 
         viewModel.gestureFlow.collectInViewLifecycle { rawGesture ->
-            // EPUB 表示中は復習ジェスチャーを通さない（読書に専念させる）
-            if (epubBook == null) {
+            // EPUB 表示中・読み込み中は復習ジェスチャーを通さない（読書に専念させる）
+            if (epubBook == null && !epubLoading) {
                 reviewerWebViewClient.onGesture(rawGesture)
             }
         }
@@ -416,8 +437,8 @@ class ReviewerFragment :
 
     @NeedsTest("Whiteboard takes priority on key events")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // EPUB 表示中はレビュアーのキー割当を通さない
-        if (epubBook != null) return false
+        // EPUB 表示中・読み込み中はレビュアーのキー割当を通さない
+        if (epubBook != null || epubLoading) return false
         if (
             event.action != KeyEvent.ACTION_DOWN ||
             view?.let { binding.typeAnswerEditText }?.isFocused == true
@@ -444,8 +465,8 @@ class ReviewerFragment :
             showEpubTocDialog()
             return true
         }
-        // EPUB 表示中は、カードに対する操作（編集・保留など）を通さない
-        if (epubBook != null) {
+        // EPUB 表示中・読み込み中は、カードに対する操作（編集・保留など）を通さない
+        if (epubBook != null || epubLoading) {
             showSnackbar(getString(R.string.vertical_typeset_epub_mode_notice))
             return true
         }
@@ -480,8 +501,26 @@ class ReviewerFragment :
         val dividesSwitch = view.findViewById<SwitchCompat>(R.id.typeset_divides_switch)
 
         val current = VerticalTypeset.settings(context)
+        // EPUB 読書中は、向きの初期表示を「その本で有効な向き」にする
+        // （ユーザー選択 ＞ 本の指定 ＞ 全体設定。OFF は選ばない）
+        val dialogEpubBook = epubBook
+        val initialMode =
+            if (dialogEpubBook != null) {
+                when (
+                    EpubReader.savedDirection(context, dialogEpubBook.bookId)
+                        ?: dialogEpubBook.direction
+                ) {
+                    "vertical" -> VerticalTypeset.Mode.VERTICAL
+                    "horizontal" -> VerticalTypeset.Mode.HORIZONTAL
+                    else ->
+                        current.mode.takeIf { it != VerticalTypeset.Mode.OFF }
+                            ?: VerticalTypeset.Mode.VERTICAL
+                }
+            } else {
+                current.mode
+            }
         modeGroup.check(
-            when (current.mode) {
+            when (initialMode) {
                 VerticalTypeset.Mode.VERTICAL -> R.id.typeset_mode_vertical
                 VerticalTypeset.Mode.HORIZONTAL -> R.id.typeset_mode_horizontal
                 VerticalTypeset.Mode.OFF -> R.id.typeset_mode_off
@@ -537,9 +576,31 @@ class ReviewerFragment :
 
         fun apply() {
             val newSettings = readSettings()
-            VerticalTypeset.saveSettings(context, newSettings)
-            val json = VerticalTypeset.configJson(newSettings)
-            webViewLayout.evaluateJavascript("window.__vrApplyConfig && window.__vrApplyConfig($json)")
+            val book = epubBook
+            if (book != null && newSettings.mode != VerticalTypeset.Mode.OFF) {
+                // EPUB 読書中：向きは「その本の設定」として保存し、全体
+                // 設定の向きは変えない（本の指定とユーザーの選択は別の
+                // 設定）。向き以外の項目は従来どおり全体設定として保存
+                // する。EPUB を閉じるときは finishEpubMode が全体設定の
+                // 内容で再適用する。
+                if (newSettings.mode != initialMode) {
+                    val dir = newSettings.mode.prefValue
+                    EpubReader.saveDirection(context, book.bookId, dir)
+                    val quotedDir = JSONObject.quote(dir)
+                    webViewLayout.evaluateJavascript(
+                        "window.__vrEpubSetDirection && window.__vrEpubSetDirection($quotedDir)",
+                    )
+                }
+                val globalSettings =
+                    newSettings.copy(mode = VerticalTypeset.settings(context).mode)
+                VerticalTypeset.saveSettings(context, globalSettings)
+                val json = VerticalTypeset.configJson(newSettings)
+                webViewLayout.evaluateJavascript("window.__vrApplyConfig && window.__vrApplyConfig($json)")
+            } else {
+                VerticalTypeset.saveSettings(context, newSettings)
+                val json = VerticalTypeset.configJson(newSettings)
+                webViewLayout.evaluateJavascript("window.__vrApplyConfig && window.__vrApplyConfig($json)")
+            }
             refreshValues()
         }
 
@@ -588,12 +649,22 @@ class ReviewerFragment :
         uri: Uri,
         fromLibrary: Boolean = false,
         fromDeckList: Boolean = false,
+        loadingTitle: String? = null,
     ) {
         val context = requireContext()
+        if (fromDeckList) epubLoadingFromDeckList = true
+        // 供給が終わるまで背後のカードを見せない（読み込み中表示で覆う。
+        // 外れるのはスクリプト側から段落総数が通知されたとき）
+        showEpubLoading(loadingTitle)
+        val generation = ++epubLoadGeneration
         viewLifecycleOwner.lifecycleScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { EpubReader.load(context, uri) }
-            }.fold(
+            val result =
+                runCatching {
+                    withContext(Dispatchers.IO) { EpubReader.load(context, uri) }
+                }
+            // 読み込みがキャンセルされていたら結果は捨てる
+            if (generation != epubLoadGeneration) return@launch
+            result.fold(
                 onSuccess = { book ->
                     startEpub(book, fromDeckList = fromDeckList)
                     if (!fromLibrary) {
@@ -610,6 +681,7 @@ class ReviewerFragment :
                     }
                 },
                 onFailure = { error ->
+                    hideEpubLoading()
                     Timber.w(error, "EPUB: failed to load %s", uri)
                     showSnackbar(
                         getString(
@@ -629,11 +701,48 @@ class ReviewerFragment :
     private fun openLibraryBook(bookId: String) {
         val file = EpubLibrary.fileFor(requireContext(), bookId)
         if (!file.exists()) {
+            hideEpubLoading()
             Timber.w("EPUB: library file missing for book %s", bookId)
             showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
             return
         }
-        loadEpub(Uri.fromFile(file), fromLibrary = true, fromDeckList = true)
+        loadEpub(
+            Uri.fromFile(file),
+            fromLibrary = true,
+            fromDeckList = true,
+            loadingTitle = EpubLibrary.titleFor(requireContext(), bookId),
+        )
+    }
+
+    /** EPUB の読み込み中表示を出す（背後のカードを見せない）。 */
+    private fun showEpubLoading(title: String?) {
+        epubLoading = true
+        binding.epubLoadingTitle.text =
+            title?.takeIf { it.isNotBlank() }
+                ?: getString(R.string.vertical_typeset_epub_kind)
+        binding.epubLoadingOverlay.isVisible = true
+        binding.answerArea.isVisible = false
+        binding.typeAnswerContainer.isVisible = false
+    }
+
+    /** EPUB の読み込み中表示を消す（本が開いた・失敗した・閉じたとき）。 */
+    private fun hideEpubLoading() {
+        if (!epubLoading) return
+        epubLoading = false
+        epubLoadingFromDeckList = false
+        binding.epubLoadingOverlay.isVisible = false
+        if (epubBook == null) {
+            binding.answerArea.isVisible = Prefs.showAnswerButtons
+        }
+    }
+
+    /** 読み込み中の EPUB を取りやめる（戻る操作）。 */
+    private fun cancelEpubLoading() {
+        // 世代を進めて、進行中の読み込み結果を捨てさせる
+        epubLoadGeneration++
+        val fromDeckList = epubLoadingFromDeckList
+        hideEpubLoading()
+        if (fromDeckList) requireActivity().finish()
     }
 
     private fun startEpub(
@@ -642,6 +751,10 @@ class ReviewerFragment :
     ) {
         epubBook = book
         epubFromDeckList = fromDeckList
+        // 読み込み中表示には実際の書名を出す（解析が済んだ時点で分かる）
+        if (epubLoading && book.title.isNotBlank()) {
+            binding.epubLoadingTitle.text = book.title
+        }
         // 復習UI（回答ボタン）を隠して読書モードにする
         binding.answerArea.isVisible = false
         val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
@@ -690,9 +803,13 @@ class ReviewerFragment :
             JSONObject()
                 .put("title", book.title)
                 .put("startIndex", startIndex)
-        // 表紙と本ごとの向き指定があれば一緒に渡す
+        // 表紙と本ごとの向き指定があれば一緒に渡す。ユーザーがその本に
+        // ついて選んだ向き（本ごとの設定）があれば、それも渡す
+        // （優先順位はスクリプト側：ユーザー選択 ＞ 本の指定 ＞ 全体設定）
         book.coverDataUri?.let { payload.put("cover", it) }
         book.direction?.let { payload.put("direction", it) }
+        EpubReader.savedDirection(requireContext(), book.bookId)
+            ?.let { payload.put("userDirection", it) }
         webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart(${payload.toString()})")
     }
 
@@ -729,6 +846,8 @@ class ReviewerFragment :
             command.startsWith("total/") -> {
                 // 段落総数を控える（トップ画面の一覧で「段落 n / 総数」と出すため）
                 val count = command.removePrefix("total/").toIntOrNull() ?: return
+                // 本の供給が完了したので、読み込み中表示を外す
+                hideEpubLoading()
                 epubBook?.let { book ->
                     EpubReader.saveParagraphCount(requireContext(), book.bookId, count)
                 }
@@ -744,6 +863,9 @@ class ReviewerFragment :
                 val fromDeckList = epubFromDeckList
                 finishEpubMode()
                 if (fromDeckList) {
+                    // 画面ごと閉じるため、理由は Toast で見えるようにする
+                    val appContext = requireContext().applicationContext
+                    Toast.makeText(appContext, R.string.vertical_typeset_epub_error_empty, Toast.LENGTH_LONG).show()
                     requireActivity().finish()
                 } else {
                     showSnackbar(getString(R.string.vertical_typeset_epub_error_empty))
@@ -753,6 +875,8 @@ class ReviewerFragment :
                 val fromDeckList = epubFromDeckList
                 finishEpubMode()
                 if (fromDeckList) {
+                    val appContext = requireContext().applicationContext
+                    Toast.makeText(appContext, R.string.vertical_typeset_epub_error_parse, Toast.LENGTH_LONG).show()
                     requireActivity().finish()
                 } else {
                     showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
@@ -786,10 +910,16 @@ class ReviewerFragment :
 
     /** EPUB モードの後片付け（複数経路から呼ばれても安全な冪等処理）。 */
     private fun finishEpubMode() {
+        hideEpubLoading()
         if (epubBook == null) return
         epubBook = null
         epubFromDeckList = false
         binding.answerArea.isVisible = Prefs.showAnswerButtons
+        // EPUB 中に組版設定（向き等）を変えた場合に備え、カード表示は
+        // 全体設定の内容で再適用しておく
+        val json =
+            VerticalTypeset.configJson(VerticalTypeset.settings(requireContext()))
+        webViewLayout.evaluateJavascript("window.__vrApplyConfig && window.__vrApplyConfig($json)")
     }
 
     @NeedsTest("Whiteboard takes priority on shake events")

@@ -196,4 +196,40 @@
 
         </LinearLayout>
     </LinearLayout>
+
+    <!-- フォーク独自機能：EPUB 読み込み中表示。デッキリストから本を
+         開いたとき、本の供給が終わるまで背後のカード（前回学習した
+         デッキの学習画面）を見せないための不透明な覆い。
+         ReviewerFragment が出し入れする。 -->
+    <LinearLayout
+        android:id="@+id/epub_loading_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="?attr/colorSurface"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:visibility="gone"
+        tools:visibility="visible">
+
+        <ProgressBar
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:id="@+id/epub_loading_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:textSize="16sp"
+            tools:text="書名" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/vertical_typeset_epub_loading"
+            android:textSize="14sp" />
+    </LinearLayout>
 </androidx.coordinatorlayout.widget.CoordinatorLayout>
