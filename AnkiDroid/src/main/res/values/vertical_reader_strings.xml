@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- 縦書きリーダー（フォーク独自機能）の表示名。レビュー画面のメニューとリーダー画面のタイトルに使う -->
+    <string name="vertical_reader_title">縦書きで表示</string>
+</resources>

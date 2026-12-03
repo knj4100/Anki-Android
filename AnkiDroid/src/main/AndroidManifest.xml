@@ -329,6 +329,12 @@
             </intent-filter>
         </activity>
         <activity
+            android:name="com.ichi2.anki.verticalreader.VerticalReaderActivity"
+            android:label="@string/vertical_reader_title"
+            android:exported="false"
+            android:configChanges="keyboardHidden|orientation|screenSize"
+            />
+        <activity
             android:name="com.ichi2.anki.account.AccountActivity"
             android:label="@string/menu_my_account"
             android:exported="false"
