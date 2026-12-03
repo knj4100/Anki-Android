@@ -2,6 +2,7 @@
 # エミュレータ上で APK をインストールし、サンプルコレクションを事前配置して
 # レビュー画面（表面／裏面）のスクリーンショットを撮る。
 # reactivecircus/android-emulator-runner の script から実行される前提。
+# v4 からは「新しい学習画面」を有効化した状態で撮影する（下記 prefs 書き込み）。
 #
 # 前回（run 47009939393）の失敗分析に基づく作り替え：
 # - 前回は UI ダンプ全45ステップがランチャー画面で、アプリが一度も起動して
@@ -40,6 +41,23 @@ adb shell settings put global transition_animation_scale 0 || true
 adb shell settings put global animator_duration_scale 0 || true
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS || true
 adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
+
+# --- 新しい学習画面を有効化（初回起動前に既定 SharedPreferences へ書き込む） ---
+# Prefs.isNewStudyScreenEnabled はキー "newReviewerOptions"（既定 false）。
+# debug ビルドは run-as が使えるので、アプリ未起動のうちに prefs ファイルを
+# 直接配置する。ファイル名は PreferenceManager の既定名（<package>_preferences）。
+cat > "$DBG/prefs.xml" <<'EOF'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <boolean name="newReviewerOptions" value="true" />
+</map>
+EOF
+adb push "$DBG/prefs.xml" /sdcard/vr_prefs.xml >/dev/null
+adb shell run-as "$PKG" mkdir -p shared_prefs || log "run-as mkdir failed"
+adb shell run-as "$PKG" cp /sdcard/vr_prefs.xml "shared_prefs/${PKG}_preferences.xml" \
+  || log "run-as cp failed"
+adb shell run-as "$PKG" ls -la shared_prefs/ > "$DBG/prefs_dir.txt" 2>&1 || true
+log "New study screen preference seeded"
 
 # --- コレクションを事前配置（.apkg は zip。中身の collection.anki2 を取り出す） ---
 rm -rf seed && mkdir -p seed
