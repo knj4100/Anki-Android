@@ -619,8 +619,11 @@ open class DeckPicker :
         // The first list may arrive after RecyclerView restores its view hierarchy.
         deckListAdapter.stateRestorationPolicy = RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY
         // フォーク独自機能：デッキの後ろに EPUB ライブラリを連結し、同じリストに並べる
+        // 注意：ConcatAdapter.setStateRestorationPolicy() は無条件に
+        // UnsupportedOperationException を投げる（ポリシーは子アダプタから推論される）。
+        // deckListAdapter には既に PREVENT_WHEN_EMPTY が設定されており、連結後の
+        // ポリシーもそれが推論されるため、ここで設定してはいけない。
         val deckAndBookAdapter = ConcatAdapter(deckListAdapter, epubBookAdapter)
-        deckAndBookAdapter.stateRestorationPolicy = RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY
         deckPickerBinding.decks.adapter = deckAndBookAdapter
         refreshEpubBooks()
         if (bottomNavigationEnabled) {
@@ -2531,9 +2534,21 @@ open class DeckPicker :
         reviewLauncher.navigate(ReviewDeckDestination.CurrentDeck)
     }
 
-    /** EPUB ライブラリの表示を最新の状態にする（フォーク独自機能）。 */
+    /**
+     * EPUB ライブラリの表示を最新の状態にする（フォーク独自機能）。
+     *
+     * ファイル列挙はメインスレッドで行わず、失敗してもデッキリスト全体を
+     * 巻き込まないよう例外はここで隔離する（本の表示だけが空になる）。
+     */
     private fun refreshEpubBooks() {
-        epubBookAdapter.submit(EpubLibrary.listBooks(this))
+        lifecycleScope.launch {
+            runCatching {
+                val books = withContext(Dispatchers.IO) { EpubLibrary.listBooks(this@DeckPicker) }
+                epubBookAdapter.submit(books)
+            }.onFailure { error ->
+                Timber.w(error, "EPUB: failed to refresh the library list")
+            }
+        }
     }
 
     /** 選択された EPUB をライブラリへインポートする（フォーク独自機能）。 */

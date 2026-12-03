@@ -48,19 +48,24 @@ object EpubLibrary {
     fun listBooks(context: Context): List<LibraryBook> {
         val dir = booksDir(context)
         val files =
-            dir.listFiles { file -> file.isFile && file.extension.equals("epub", ignoreCase = true) }
-                ?: return emptyList()
+            runCatching {
+                dir.listFiles { file -> file.isFile && file.extension.equals("epub", ignoreCase = true) }
+            }.getOrNull() ?: return emptyList()
         val prefs = context.sharedPrefs()
         return files
-            .map { file ->
-                val bookId = file.nameWithoutExtension
-                LibraryBook(
-                    bookId = bookId,
-                    title = prefs.getString(KEY_TITLE_PREFIX + bookId, null) ?: file.name,
-                    fileName = prefs.getString(KEY_FILE_NAME_PREFIX + bookId, null) ?: file.name,
-                    position = EpubReader.savedPosition(context, bookId),
-                    paragraphCount = EpubReader.paragraphCount(context, bookId),
-                ) to prefs.getLong(KEY_IMPORTED_AT_PREFIX + bookId, file.lastModified())
+            .mapNotNull { file ->
+                // 1冊分のメタデータが壊れていても（型の合わない保存値など）、
+                // その本を読み飛ばすだけで一覧全体は生かす。
+                runCatching {
+                    val bookId = file.nameWithoutExtension
+                    LibraryBook(
+                        bookId = bookId,
+                        title = prefs.getString(KEY_TITLE_PREFIX + bookId, null) ?: file.name,
+                        fileName = prefs.getString(KEY_FILE_NAME_PREFIX + bookId, null) ?: file.name,
+                        position = EpubReader.savedPosition(context, bookId),
+                        paragraphCount = EpubReader.paragraphCount(context, bookId),
+                    ) to prefs.getLong(KEY_IMPORTED_AT_PREFIX + bookId, file.lastModified())
+                }.getOrNull()
             }.sortedByDescending { it.second }
             .map { it.first }
     }
