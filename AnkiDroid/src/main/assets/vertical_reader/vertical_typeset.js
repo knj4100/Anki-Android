@@ -103,8 +103,11 @@
 
   // テキストを「表／裏のグループ × 段落」に分ける。
   // 区切り（センチネル）がなければグループは1つ。段落は空行で区切る。
+  // 戻り値の配列には answerGroup（裏グループのインデックス、なければ -1）を
+  // 付ける。回答表示時のスクロール位置合わせに使う。
   function splitGroups(text) {
     var groups = [];
+    var answerGroup = -1;
     var parts = text.split(ANSWER_SENTINEL);
     for (var i = 0; i < parts.length; i++) {
       var paras = [];
@@ -113,8 +116,12 @@
         var t = rawParas[j].trim();
         if (t) paras.push(t);
       }
-      if (paras.length) groups.push(paras);
+      if (paras.length) {
+        if (i === 1) answerGroup = groups.length;
+        groups.push(paras);
+      }
     }
+    groups.answerGroup = answerGroup;
     return groups;
   }
 
@@ -506,7 +513,7 @@
     wrap.className = 'vr-wrap';
     flow.appendChild(wrap);
     back.appendChild(flow);
-    return { back: back, flow: flow, wrap: wrap, blocks: [], groups: [], renderQueued: false, pendingScrollReset: false };
+    return { back: back, flow: flow, wrap: wrap, blocks: [], groups: [], renderQueued: false, pendingScrollReset: false, answerBlock: null };
   }
 
   // モード切替時にビューのクラス（方向）を現在の設定へ合わせる
@@ -519,7 +526,26 @@
   // （回答表示で表側のスクロール位置を引き継がないため）。リサイズ起因の
   // 再描画では位置を保持する。組版確定後にもう一度適用し、ブラウザの
   // スクロールアンカーによるずれを打ち消す。
+  // 回答表示（裏ブロックがある場合）は、裏ブロックの開始位置が表示の
+  // 先頭に来るよう合わせる（縦書き＝裏ブロックの開始が右端、横書き＝
+  // 裏ブロックの先頭が上）。裏ブロックがなければ従来どおり先頭へ。
   function resetScrollToStart(view) {
+    var answerEl = view.answerBlock;
+    if (answerEl && view.flow.contains(answerEl)) {
+      var flowRect = view.flow.getBoundingClientRect();
+      var rect = answerEl.getBoundingClientRect();
+      if (VERTICAL) {
+        // 裏ブロック右端の読み座標（フロー右端からの距離）まで進める
+        var pos = -view.flow.scrollLeft + (flowRect.right - rect.right);
+        var max = Math.max(0, view.flow.scrollWidth - view.flow.clientWidth);
+        view.flow.scrollLeft = -Math.min(Math.max(pos, 0), max);
+      } else {
+        var top = view.flow.scrollTop + (rect.top - flowRect.top);
+        var maxV = Math.max(0, view.flow.scrollHeight - view.flow.clientHeight);
+        view.flow.scrollTop = Math.min(Math.max(top, 0), maxV);
+      }
+      return;
+    }
     if (VERTICAL) {
       view.flow.scrollLeft = 0;
     } else {
@@ -711,6 +737,8 @@
     view.pendingScrollReset = true;
     view.wrap.replaceChildren();
     view.wrap.style.opacity = '0';
+    view.answerBlock = null;
+    var answerGroup = typeof groups.answerGroup === 'number' ? groups.answerGroup : -1;
     var flatIndex = 0;
     groups.forEach(function (paras, groupIndex) {
       if (groupIndex > 0) {
@@ -722,6 +750,7 @@
         var rubies = rubyGroupsList ? rubyGroupsList[flatIndex] : null;
         flatIndex++;
         var block = buildBlock(text, rubies);
+        if (groupIndex === answerGroup && !view.answerBlock) view.answerBlock = block.el;
         view.blocks.push(block);
         view.wrap.appendChild(block.el);
       });
@@ -887,6 +916,7 @@
       view.blocks.forEach(destroyBlock);
       view.blocks = [];
       view.groups = [];
+      view.answerBlock = null;
       // 内容が差し替わったので、描画後にスクロールを先頭へ戻す
       view.pendingScrollReset = true;
       view.wrap.replaceChildren();
