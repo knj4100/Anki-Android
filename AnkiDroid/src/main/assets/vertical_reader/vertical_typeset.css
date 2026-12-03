@@ -211,3 +211,29 @@ html.vr-active #qa {
 .vr-epub-indicator.vr-show {
   opacity: 1;
 }
+
+/* EPUB の画像ブロック：文字組版には混ぜず、段落ブロックの並びの中に
+   単独で置く。画像は読書領域（余白を除いた画面）に収まるよう最大寸法を
+   制限し、アスペクト比は維持する。縦書き・横書き共通の規則にし、
+   どちらのモードでも領域からはみ出さないようにする。 */
+.vr-image-block {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#vr-flow.vr-horizontal .vr-image-block {
+  min-height: calc(100vh - (var(--vr-pad-y, 32px) * 2));
+  margin-bottom: 0;
+}
+.vr-image-block img {
+  display: block;
+  max-width: calc(100vw - (var(--vr-pad-x, 24px) * 2));
+  max-height: calc(100vh - (var(--vr-pad-y, 32px) * 2));
+  object-fit: contain;
+}
+
+/* 組版が無効な場合の素表示でも、EPUB の画像が画面からはみ出さないようにする */
+#vr-epub-content .vr-epub-img {
+  max-width: 100%;
+  height: auto;
+}

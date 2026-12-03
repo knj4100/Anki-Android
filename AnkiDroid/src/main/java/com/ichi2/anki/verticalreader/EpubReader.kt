@@ -4,6 +4,7 @@ package com.ichi2.anki.verticalreader
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import androidx.core.content.edit
 import com.ichi2.anki.common.preferences.sharedPrefs
 import java.io.ByteArrayInputStream
@@ -17,9 +18,10 @@ import java.util.zip.ZipInputStream
  * ZIP を展開し、META-INF/container.xml → OPF を辿って spine 順の
  * 章（XHTML 文字列）を返す。段落の抽出は WebView 側のスクリプト
  * （vertical_typeset.js）が行うため、ここでは文書の取り出しまでを担う。
+ * 画像は manifest の image/* を data URI 化して一緒に渡し、スクリプト側が
+ * 章ファイルのパスを起点に参照を解決して本文中の位置へ配置する。
  *
  * - 対象は DRM なしの EPUB のみ（encryption.xml があれば開かない）
- * - 画像などのバイナリは取り出さない（テキストのみ）
  * - 読書位置は書籍 ID（ファイル内容のハッシュ）ごとに
  *   デフォルト SharedPreferences へ保存する。Anki のコレクションや
  *   スケジューラには一切触れない。
@@ -29,6 +31,10 @@ object EpubReader {
         val bookId: String,
         val title: String,
         val chapters: List<String>,
+        /** [chapters] と同じ順の、EPUB 内での章ファイルのパス（画像参照の解決用）。 */
+        val chapterPaths: List<String> = emptyList(),
+        /** EPUB 内の画像パス -> data URI。本文中の画像配置用。 */
+        val images: Map<String, String> = emptyMap(),
     )
 
     /** DRM で保護された EPUB。 */
@@ -42,6 +48,11 @@ object EpubReader {
     private const val KEY_POSITION_PREFIX = "epubReaderPosition:"
     private const val KEY_PARAGRAPH_COUNT_PREFIX = "epubReaderParagraphCount:"
     private const val MAX_EPUB_BYTES = 300L * 1024 * 1024
+
+    /** 1枚の画像の上限。これを超える画像は取り込まない（その画像だけ欠落する）。 */
+    private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "svg")
 
     fun savedPosition(
         context: Context,
@@ -164,6 +175,7 @@ object EpubReader {
 
         // spine: 表示順の idref（linear="no" は読み流しの対象外）
         val chapters = mutableListOf<String>()
+        val chapterPaths = mutableListOf<String>()
         Regex("""<itemref\b[^>]*>""").findAll(opf).forEach { match ->
             val tag = match.value
             if (attr(tag, "linear") == "no") return@forEach
@@ -173,9 +185,31 @@ object EpubReader {
             val path = resolvePath(opfDir, percentDecode(href.substringBefore('#')))
             val chapter = entries[path] ?: return@forEach
             chapters.add(chapter)
+            chapterPaths.add(path)
         }
         if (chapters.isEmpty()) throw ParseException("no readable chapters in spine")
-        return Book(bookId = bookId, title = title, chapters = chapters)
+
+        // 画像：manifest のパス -> メディアタイプを引き、ZIP 内の画像
+        // エントリを data URI 化する。manifest 未掲載の画像エントリも
+        // 拡張子からメディアタイプを推定して拾う（参照解決はスクリプト側）。
+        val mediaTypeByPath = mutableMapOf<String, String>()
+        manifest.values.forEach { (href, mediaType) ->
+            if (mediaType.startsWith("image/")) {
+                mediaTypeByPath[resolvePath(opfDir, percentDecode(href.substringBefore('#')))] = mediaType
+            }
+        }
+        val images = mutableMapOf<String, String>()
+        readImageEntries(bytes).forEach { (path, data) ->
+            val mediaType = mediaTypeByPath[path] ?: mediaTypeForExtension(path) ?: return@forEach
+            images[path] = "data:$mediaType;base64," + Base64.encodeToString(data, Base64.NO_WRAP)
+        }
+        return Book(
+            bookId = bookId,
+            title = title,
+            chapters = chapters,
+            chapterPaths = chapterPaths,
+            images = images,
+        )
     }
 
     /** ZIP からテキスト系エントリだけを読み出す（バイナリは読み飛ばす）。 */
@@ -200,6 +234,39 @@ object EpubReader {
         }
         return entries
     }
+
+    /**
+     * ZIP から画像エントリだけを読み出す（パス -> バイト列）。
+     * [MAX_IMAGE_BYTES] を超える画像は読み飛ばす（その画像だけが欠落し、
+     * 本文の読み込みは続行できる）。
+     */
+    private fun readImageEntries(bytes: ByteArray): Map<String, ByteArray> {
+        val images = mutableMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name.removePrefix("./")
+                val extension = name.substringAfterLast('.', "").lowercase()
+                if (!entry.isDirectory && extension in IMAGE_EXTENSIONS) {
+                    val data = zip.readBytes()
+                    if (data.size <= MAX_IMAGE_BYTES) {
+                        images[name] = data
+                    }
+                }
+            }
+        }
+        return images
+    }
+
+    private fun mediaTypeForExtension(path: String): String? =
+        when (path.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "svg" -> "image/svg+xml"
+            else -> null
+        }
 
     private fun attr(
         tag: String,

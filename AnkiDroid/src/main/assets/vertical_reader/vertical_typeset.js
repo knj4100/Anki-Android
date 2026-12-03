@@ -135,9 +135,11 @@
   // ---- EPUB の状態（新レビュアー専用） -----------------------------------
   // Kotlin 側から章（XHTML）を受け取り、段落へ分解して保持する。
   // 表示は通常のカードと同じ #qa パイプラインへ段落を供給して行う。
-  var epub = null; // { title, paragraphs: [{html}], index, active }
-  var epubPendingChapters = [];
+  var epub = null; // { title, paragraphs: [{html} | {image}], index, active }
+  var epubPendingChapters = []; // [{ html, base }] base は章ファイルの EPUB 内パス
   var epubPendingStart = null;
+  // EPUB 内の画像（解決済みパス -> data URI）。Kotlin 側が章に続けて渡す。
+  var epubImages = {};
 
   function epubNotify(detail) {
     try {
@@ -149,27 +151,32 @@
   }
 
   // ---- EPUB：章（XHTML）から段落を取り出す -------------------------------
-  var EPUB_BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, pre';
+  var EPUB_BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, figure';
   var EPUB_SKIP_TAGS = {
-    IMG: 1, SVG: 1, TABLE: 1, SCRIPT: 1, STYLE: 1, HR: 1, VIDEO: 1, AUDIO: 1
+    TABLE: 1, SCRIPT: 1, STYLE: 1, HR: 1, VIDEO: 1, AUDIO: 1
   };
 
+  function escapeChapterText(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
   // 段落要素を、テキストと ruby/rt/rp/br だけの最小 HTML へ整形する
-  // （画像などは扱わない。インライン要素は中身のテキストを残す）。
+  // （インライン要素は中身のテキストを残す。画像は呼び出し側で扱う）。
   function sanitizeChapterNode(node) {
     var out = '';
     var children = node.childNodes;
     for (var i = 0; i < children.length; i++) {
       var child = children[i];
       if (child.nodeType === 3) {
-        out += child.textContent
-          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        out += escapeChapterText(child.textContent);
       } else if (child.nodeType === 1) {
-        var tag = child.tagName;
+        var tag = (child.tagName || '').toUpperCase();
         if (tag === 'BR') {
           out += '<br>';
+        } else if (tag === 'IMG' || tag === 'SVG' || tag === 'IMAGE') {
+          // 画像は splitBlockSegments 側で画像ブロックとして扱う
         } else if (EPUB_SKIP_TAGS[tag]) {
-          // 画像・表などは対象外（テキストのみ）
+          // 表などは対象外（テキストのみ）
         } else if (tag === 'RUBY' || tag === 'RT' || tag === 'RP') {
           out += '<' + tag.toLowerCase() + '>' + sanitizeChapterNode(child) +
             '</' + tag.toLowerCase() + '>';
@@ -181,30 +188,169 @@
     return out;
   }
 
-  function extractParagraphsFromChapter(html) {
-    var doc = new DOMParser().parseFromString(html, 'text/html');
-    if (!doc || !doc.body) return [];
-    var all = doc.body.querySelectorAll(EPUB_BLOCK_SELECTOR + ', div');
-    var paragraphs = [];
-    all.forEach(function (el) {
-      if (el.tagName === 'DIV') {
-        // ブロック要素を含む div、ブロック要素内の div、div を含む div は
-        // 対象にしない（最も内側の div だけが段落候補になる）
-        if (el.closest(EPUB_BLOCK_SELECTOR)) return;
-        if (el.querySelector(EPUB_BLOCK_SELECTOR)) return;
-        if (el.querySelector('div')) return;
-      } else if (el.parentElement && el.parentElement.closest(EPUB_BLOCK_SELECTOR)) {
-        // ブロック要素に内包されるものは外側の要素で拾う
+  // ---- EPUB：画像の解決 ---------------------------------------------------
+  // 章ファイルのあるディレクトリを起点に、画像の href を EPUB 内の
+  // 絶対パスへ解決する（Kotlin 側 EpubReader.resolvePath と同じ規則）。
+  function epubChapterDir(chapterPath) {
+    if (!chapterPath) return '';
+    var i = chapterPath.lastIndexOf('/');
+    return i >= 0 ? chapterPath.substring(0, i) : '';
+  }
+
+  function resolveEpubPath(baseDir, href) {
+    var clean = String(href).split('#')[0];
+    try { clean = decodeURIComponent(clean); } catch (e) { /* そのまま使う */ }
+    var joined = clean.charAt(0) === '/'
+      ? clean.substring(1)
+      : (baseDir ? baseDir + '/' + clean : clean);
+    var parts = [];
+    joined.split('/').forEach(function (part) {
+      if (part === '' || part === '.') return;
+      if (part === '..') {
+        if (parts.length) parts.pop();
         return;
       }
-      var clean = sanitizeChapterNode(el);
-      var textOnly = clean.replace(/<[^>]*>/g, '')
-        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-        .trim();
-      if (!textOnly) return; // 画像のみ等の段落は落とす
-      paragraphs.push({ html: clean });
+      parts.push(part);
     });
-    return paragraphs;
+    return parts.join('/');
+  }
+
+  // 画像の参照先（img の src、なければ srcset の先頭候補）
+  function epubImgSrc(img) {
+    var src = img.getAttribute('src');
+    if (!src) {
+      var srcset = img.getAttribute('srcset');
+      if (srcset) src = srcset.split(',')[0].trim().split(/\s+/)[0];
+    }
+    return src || null;
+  }
+
+  // SVG ラッパー内の image 要素の参照先（全ページ図版でよくある形）
+  function epubSvgSrc(svg) {
+    var image = svg.querySelector ? svg.querySelector('image') : null;
+    if (!image) return null;
+    return image.getAttribute('href') || image.getAttribute('xlink:href');
+  }
+
+  // 参照を data URI へ解決する。解決できなければ null（その画像だけ落とす）。
+  function lookupEpubImage(baseDir, src) {
+    if (!src) return null;
+    return epubImages[resolveEpubPath(baseDir, src)] || null;
+  }
+
+  function chapterTextOnly(clean) {
+    return clean.replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .trim();
+  }
+
+  // ブロック要素の内容を文書順に走査し、画像の位置で分割して
+  // テキスト段落 {html} と画像 {image} の並びにする。段落の途中に
+  // 画像があれば、その位置で段落が分かれて間に画像が入る。
+  // 解決できない画像はその画像だけを落とし、前後の文はつながったまま残る。
+  function splitBlockSegments(el, baseDir) {
+    var items = [];
+    var buf = '';
+    function flushText() {
+      var clean = buf;
+      buf = '';
+      if (chapterTextOnly(clean)) items.push({ html: clean });
+    }
+    function emitImage(src) {
+      var dataUri = lookupEpubImage(baseDir, src);
+      if (!dataUri) return;
+      flushText();
+      items.push({ image: dataUri });
+    }
+    function containsImage(node) {
+      return !!(node.querySelector &&
+        (node.querySelector('img') || node.querySelector('image')));
+    }
+    function walk(node) {
+      var children = node.childNodes;
+      for (var i = 0; i < children.length; i++) {
+        var child = children[i];
+        if (child.nodeType === 3) {
+          buf += escapeChapterText(child.textContent);
+        } else if (child.nodeType === 1) {
+          var tag = (child.tagName || '').toUpperCase();
+          if (tag === 'BR') {
+            buf += '<br>';
+          } else if (tag === 'IMG') {
+            emitImage(epubImgSrc(child));
+          } else if (tag === 'SVG') {
+            emitImage(epubSvgSrc(child));
+          } else if (tag === 'IMAGE') {
+            emitImage(child.getAttribute('href') || child.getAttribute('xlink:href'));
+          } else if (tag === 'RUBY' || tag === 'RT' || tag === 'RP') {
+            buf += '<' + tag.toLowerCase() + '>' + sanitizeChapterNode(child) +
+              '</' + tag.toLowerCase() + '>';
+          } else if (EPUB_SKIP_TAGS[tag]) {
+            // 表・スクリプトなどは対象外
+          } else if (containsImage(child)) {
+            walk(child);
+          } else {
+            buf += sanitizeChapterNode(child);
+          }
+        }
+      }
+    }
+    walk(el);
+    flushText();
+    return items;
+  }
+
+  // 段落候補になる要素かどうか（従来の抽出と同じ規則）
+  function isEpubCandidate(el) {
+    if (el.tagName === 'DIV') {
+      // ブロック要素を含む div、ブロック要素内の div、div を含む div は
+      // 対象にしない（最も内側の div だけが段落候補になる）
+      if (el.closest(EPUB_BLOCK_SELECTOR)) return false;
+      if (el.querySelector(EPUB_BLOCK_SELECTOR)) return false;
+      if (el.querySelector('div')) return false;
+      return true;
+    }
+    // ブロック要素に内包されるものは外側の要素で拾う
+    if (el.parentElement && el.parentElement.closest(EPUB_BLOCK_SELECTOR)) return false;
+    return true;
+  }
+
+  function extractParagraphsFromChapter(chapter) {
+    var html = typeof chapter === 'string' ? chapter : chapter.html;
+    var baseDir = epubChapterDir(typeof chapter === 'string' ? '' : chapter.base);
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    if (!doc || !doc.body) return [];
+    var candidates = [];
+    doc.body.querySelectorAll(EPUB_BLOCK_SELECTOR + ', div').forEach(function (el) {
+      if (isEpubCandidate(el)) candidates.push(el);
+    });
+    var candidateSet = new Set(candidates);
+    var consumed = new Set();
+    function markConsumed(el) {
+      consumed.add(el);
+      el.querySelectorAll('*').forEach(function (d) { consumed.add(d); });
+    }
+    var items = [];
+    // 文書順に走査する。候補ブロックはセグメント化し、候補の外にある
+    // 画像（ブロック要素に包まれていないもの）はその位置で拾う。
+    doc.body.querySelectorAll('*').forEach(function (el) {
+      if (consumed.has(el)) return;
+      var tag = (el.tagName || '').toUpperCase();
+      if (candidateSet.has(el)) {
+        splitBlockSegments(el, baseDir).forEach(function (item) { items.push(item); });
+        markConsumed(el);
+      } else if (tag === 'IMG') {
+        var dataUri = lookupEpubImage(baseDir, epubImgSrc(el));
+        if (dataUri) items.push({ image: dataUri });
+      } else if (tag === 'SVG') {
+        var svgUri = lookupEpubImage(baseDir, epubSvgSrc(el));
+        if (svgUri) {
+          items.push({ image: svgUri });
+          markConsumed(el);
+        }
+      }
+    });
+    return items;
   }
 
   function isBlankGlyph(g) {
@@ -708,10 +854,51 @@
       while (qa.firstChild) qa.removeChild(qa.firstChild);
       var container = document.createElement('div');
       container.id = 'vr-epub-content';
-      container.innerHTML = epub.paragraphs[epub.index].html;
+      var item = epub.paragraphs[epub.index];
+      if (item.image) {
+        var img = document.createElement('img');
+        img.className = 'vr-epub-img';
+        img.src = item.image;
+        img.alt = '';
+        container.appendChild(img);
+      } else {
+        container.innerHTML = item.html;
+      }
       qa.appendChild(container);
       signature = null;
       settledPlain = false;
+    }
+
+    // 供給済みの段落が現在の項目と一致しているか（自己回復の判定）。
+    // 画像項目は img 要素の src で比べる。
+    function epubFeedMatches(container) {
+      if (!container) return false;
+      var item = epub.paragraphs[epub.index];
+      if (item.image) {
+        var img = container.querySelector('img.vr-epub-img');
+        return !!img && img.getAttribute('src') === item.image;
+      }
+      return container.innerHTML === item.html;
+    }
+
+    // 画像項目の表示：文字組版には混ぜず、画像だけのブロックを組版
+    // ビューへ置く（段落ブロックの並びに挟まる形）。
+    function setImageBlock(view, src) {
+      view.blocks.forEach(destroyBlock);
+      view.blocks = [];
+      view.groups = [];
+      // 内容が差し替わったので、描画後にスクロールを先頭へ戻す
+      view.pendingScrollReset = true;
+      view.wrap.replaceChildren();
+      view.wrap.style.opacity = '0';
+      var blockEl = document.createElement('div');
+      blockEl.className = 'vr-block vr-image-block';
+      var img = document.createElement('img');
+      img.className = 'vr-epub-img';
+      img.src = src;
+      img.alt = '';
+      blockEl.appendChild(img);
+      view.wrap.appendChild(blockEl);
     }
 
     function enterEpub() {
@@ -869,7 +1056,7 @@
         var fed = epubHolder.querySelector
           ? epubHolder.querySelector('#vr-epub-content')
           : null;
-        if (!fed || fed.innerHTML !== epub.paragraphs[epub.index].html) {
+        if (!epubFeedMatches(fed)) {
           feedEpubParagraph();
           return;
         }
@@ -884,6 +1071,35 @@
       var epubContainer = (epub && epub.active)
         ? holder.querySelector('#vr-epub-content')
         : null;
+      var epubItem = epubContainer ? epub.paragraphs[epub.index] : null;
+      if (epubItem && epubItem.image) {
+        // 画像項目：組版はせず、画像ブロックだけを表示する
+        collectOriginalNodes();
+        if (viewDetached) {
+          view.blocks.forEach(destroyBlock);
+          view = null;
+        }
+        if (!view) {
+          view = createView('vr-env-new');
+          view.onTotalFailure = (function (created) {
+            return function () { handleTotalFailure(created); };
+          })(view);
+          qa.appendChild(view.back);
+        } else {
+          syncViewMode(view);
+        }
+        qa.classList.add('vr-on');
+        document.documentElement.classList.add('vr-active');
+        signature = sig;
+        settledPlain = false;
+        setImageBlock(view, epubItem.image);
+        if (epub.index !== epubShownIndex) {
+          epubShownIndex = epub.index;
+          showEpubIndicator();
+        }
+        renderView(view);
+        return;
+      }
       var groups;
       var blockRubies = null;
       if (epubContainer) {
@@ -998,8 +1214,19 @@
   };
 
   // ---- EPUB の入口（Kotlin 側から呼ばれる） ------------------------------
-  window.__vrEpubAddChapter = function (html) {
-    if (typeof html === 'string' && html) epubPendingChapters.push(html);
+  // Kotlin 側は「章（+章ファイルのパス）→ 画像（パス -> data URI）→ 開始」の
+  // 順に渡す。章の受け付けが新しい本の先頭になるため、そこで画像マップを
+  // リセットする（前の本の画像が残らないように）。
+  window.__vrEpubAddChapter = function (html, base) {
+    if (typeof html !== 'string' || !html) return;
+    if (!epubPendingChapters.length) epubImages = {};
+    epubPendingChapters.push({ html: html, base: base || '' });
+  };
+
+  window.__vrEpubAddImage = function (path, dataUri) {
+    if (typeof path === 'string' && path && typeof dataUri === 'string' && dataUri) {
+      epubImages[path] = dataUri;
+    }
   };
 
   window.__vrEpubStart = function (payload) {
@@ -1010,8 +1237,8 @@
       return;
     }
     var paragraphs = [];
-    epubPendingChapters.forEach(function (html) {
-      extractParagraphsFromChapter(html).forEach(function (p) {
+    epubPendingChapters.forEach(function (chapter) {
+      extractParagraphsFromChapter(chapter).forEach(function (p) {
         paragraphs.push(p);
       });
     });
@@ -1042,6 +1269,7 @@
     if (newEnv) newEnv.exitEpub();
     epub = null;
     epubPendingStart = null;
+    epubImages = {};
     epubNotify('close');
   };
 

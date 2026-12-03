@@ -624,10 +624,21 @@ class ReviewerFragment :
         // 復習UI（回答ボタン）を隠して読書モードにする
         binding.answerArea.isVisible = false
         val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
-        book.chapters.forEach { chapter ->
+        // スクリプト側へは「章（+章ファイルのパス）→ 画像 → 開始」の順に渡す
+        // （画像参照は章ファイルを起点に解決される。スクリプト側の
+        // __vrEpubAddChapter が新しい本の先頭で画像マップをリセットする）
+        book.chapters.forEachIndexed { index, chapter ->
             val quoted = JSONObject.quote(chapter)
+            val base = JSONObject.quote(book.chapterPaths.getOrElse(index) { "" })
             webViewLayout.evaluateJavascript(
-                "window.__vrEpubAddChapter && window.__vrEpubAddChapter($quoted)",
+                "window.__vrEpubAddChapter && window.__vrEpubAddChapter($quoted, $base)",
+            )
+        }
+        book.images.forEach { (path, dataUri) ->
+            val quotedPath = JSONObject.quote(path)
+            val quotedUri = JSONObject.quote(dataUri)
+            webViewLayout.evaluateJavascript(
+                "window.__vrEpubAddImage && window.__vrEpubAddImage($quotedPath, $quotedUri)",
             )
         }
         val payload =
