@@ -142,11 +142,31 @@
   // ---- EPUB の状態（新レビュアー専用） -----------------------------------
   // Kotlin 側から章（XHTML）を受け取り、段落へ分解して保持する。
   // 表示は通常のカードと同じ #qa パイプラインへ段落を供給して行う。
-  var epub = null; // { title, paragraphs: [{html} | {image}], index, active }
+  var epub = null; // { title, paragraphs, index, active, chapterTitles }
   var epubPendingChapters = []; // [{ html, base }] base は章ファイルの EPUB 内パス
   var epubPendingStart = null;
   // EPUB 内の画像（解決済みパス -> data URI）。Kotlin 側が章に続けて渡す。
   var epubImages = {};
+  // 書籍 CSS（Kotlin 側が __vrEpubAddCss で渡す外部スタイルシート）と
+  // 章内 <style> を簡易解釈したルール群。抽出中は epubAllRules
+  // （書籍 CSS + 現在の章の <style>）がカスケードの対象になる。
+  var epubCssRules = [];
+  var epubCssReceiving = false;
+  var epubAllRules = [];
+  var epubPendingToc = null; // [{ title, chapter, fragment }]
+  // 本ごとの向き指定（'vertical' | 'horizontal' | null）。EPUB 表示中は
+  // 全体設定より優先される（本の指定が無ければ全体設定に従う）。
+  var epubDirection = null;
+  // リンク先要素の情報と段落位置（キー: "章インデックス#フラグメント"）
+  var epubIdInfo = {};
+  var epubIdIndex = {};
+  var epubChapterStarts = [];
+
+  // 現在有効な組版の向き。EPUB 表示中で本の指定があればそちらを優先する。
+  function isVertical() {
+    if (epub && epub.active && epubDirection) return epubDirection === 'vertical';
+    return VERTICAL;
+  }
 
   function epubNotify(detail) {
     try {
@@ -155,6 +175,273 @@
     try {
       window.location.href = 'vrepub:' + detail;
     } catch (e) { /* WebView 側で横取りされる */ }
+  }
+
+  // ---- EPUB：書籍 CSS の簡易解釈 ----------------------------------------
+  // 対応する指定は font-size / font-weight / text-emphasis / writing-mode
+  // のみ。セレクタは「タグ・*・.class・#id の複合」「子孫・子などの
+  // 結合子」「カンマのグループ」までを解釈する。属性セレクタと疑似
+  // クラス／要素は取り除いて近似し、@ルール（@media・@page 等）は
+  // 丸ごと対象外とする（黙って落とすのではなく、対応範囲として報告する）。
+  function parseCssDeclarations(body) {
+    var decl = {};
+    body.split(';').forEach(function (part) {
+      var idx = part.indexOf(':');
+      if (idx < 0) return;
+      var prop = part.substring(0, idx).trim().toLowerCase();
+      var value = part.substring(idx + 1).trim().replace(/\s*!important\s*$/, '');
+      if (!value) return;
+      if (prop === 'font-size') decl.fontSize = value;
+      else if (prop === 'font-weight') decl.fontWeight = value;
+      else if (prop === 'writing-mode') decl.writingMode = value;
+      else if (prop.indexOf('text-emphasis') === 0 && value.toLowerCase() !== 'none') {
+        decl.textEmphasis = value;
+      }
+    });
+    return (decl.fontSize != null || decl.fontWeight != null ||
+      decl.writingMode != null || decl.textEmphasis != null) ? decl : null;
+  }
+
+  function parseCompoundSelector(text) {
+    var c = { tag: null, id: null, classes: [] };
+    var re = /(\*|[a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)/g;
+    var m;
+    var any = false;
+    while ((m = re.exec(text)) !== null) {
+      any = true;
+      if (m[1]) {
+        if (m[1] !== '*') c.tag = m[1].toUpperCase();
+      } else if (m[2]) c.id = m[2];
+      else if (m[3]) c.classes.push(m[3]);
+    }
+    return any ? c : null;
+  }
+
+  function parseSelector(text) {
+    var cleaned = text
+      .replace(/\[[^\]]*\]/g, '')
+      .replace(/::?[a-zA-Z-]+(\([^)]*\))?/g, '');
+    var parts = cleaned.split(/[\s>+~]+/).filter(function (s) { return !!s; });
+    if (!parts.length) return null;
+    var compounds = [];
+    for (var i = 0; i < parts.length; i++) {
+      var c = parseCompoundSelector(parts[i]);
+      if (!c) return null;
+      compounds.push(c);
+    }
+    return compounds;
+  }
+
+  function parseCssRules(cssText) {
+    var text = String(cssText).replace(/\/\*[\s\S]*?\*\//g, '');
+    var rules = [];
+    var i = 0;
+    while (i < text.length) {
+      var open = text.indexOf('{', i);
+      if (open < 0) break;
+      var selectorText = text.substring(i, open).trim();
+      var depth = 0;
+      var j = open;
+      for (; j < text.length; j++) {
+        if (text[j] === '{') depth++;
+        else if (text[j] === '}') {
+          depth--;
+          if (depth === 0) break;
+        }
+      }
+      var body = text.substring(open + 1, j);
+      i = j + 1;
+      if (!selectorText || selectorText.charAt(0) === '@') continue;
+      var decl = parseCssDeclarations(body);
+      if (!decl) continue;
+      var selectors = [];
+      selectorText.split(',').forEach(function (s) {
+        var sel = parseSelector(s);
+        if (sel) selectors.push(sel);
+      });
+      if (selectors.length) rules.push({ selectors: selectors, decl: decl });
+    }
+    return rules;
+  }
+
+  function matchesCompound(el, c) {
+    if (!el || el.nodeType !== 1) return false;
+    if (c.tag && (el.tagName || '').toUpperCase() !== c.tag) return false;
+    if (c.id && el.getAttribute('id') !== c.id) return false;
+    for (var i = 0; i < c.classes.length; i++) {
+      if (!el.classList || !el.classList.contains(c.classes[i])) return false;
+    }
+    return true;
+  }
+
+  function matchesSelector(el, compounds) {
+    var idx = compounds.length - 1;
+    if (!matchesCompound(el, compounds[idx])) return false;
+    idx--;
+    var ancestor = el.parentElement;
+    while (idx >= 0 && ancestor) {
+      if (matchesCompound(ancestor, compounds[idx])) idx--;
+      ancestor = ancestor.parentElement;
+    }
+    return idx < 0;
+  }
+
+  function selectorSpecificity(compounds) {
+    var ids = 0;
+    var classes = 0;
+    var tags = 0;
+    compounds.forEach(function (c) {
+      if (c.id) ids++;
+      classes += c.classes.length;
+      if (c.tag) tags++;
+    });
+    return [ids, classes, tags];
+  }
+
+  function compareSpec(a, b) {
+    for (var i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+  }
+
+  // 指定プロパティについて、カスケード（詳細度→出現順）で勝つ値を返す
+  function cssCascade(el, prop, rules) {
+    var best = null;
+    var bestSpec = null;
+    var bestOrder = -1;
+    for (var i = 0; i < rules.length; i++) {
+      var rule = rules[i];
+      if (rule.decl[prop] == null) continue;
+      for (var j = 0; j < rule.selectors.length; j++) {
+        if (!matchesSelector(el, rule.selectors[j])) continue;
+        var spec = selectorSpecificity(rule.selectors[j]);
+        if (!bestSpec || compareSpec(spec, bestSpec) > 0 ||
+          (compareSpec(spec, bestSpec) === 0 && i >= bestOrder)) {
+          best = rule.decl[prop];
+          bestSpec = spec;
+          bestOrder = i;
+        }
+      }
+    }
+    return best;
+  }
+
+  // ---- EPUB：要素の文字サイズ・太字・傍点の解決 --------------------------
+  // サイズは「px 空間」で解決する（ルート 16px）。優先順位は
+  // タグの既定（big/small/sup/sub）< 書籍・章 CSS < inline style。
+  // 見出しはタグ倍率を下限として保証する（本文より小さくしない）。
+  var HEADING_SCALE = { H1: 1.6, H2: 1.4, H3: 1.25, H4: 1.12, H5: 1.05, H6: 1.0 };
+  var FONT_SIZE_KEYWORDS = {
+    'xx-small': 9, 'x-small': 10, 'small': 13, 'medium': 16,
+    'large': 18, 'x-large': 24, 'xx-large': 32, 'xxx-large': 48
+  };
+
+  function parseFontSizeValue(raw, parentPx) {
+    if (raw == null) return null;
+    var s = String(raw).trim().toLowerCase();
+    if (!s) return null;
+    if (s === 'larger') return parentPx * 1.2;
+    if (s === 'smaller') return parentPx / 1.2;
+    if (FONT_SIZE_KEYWORDS[s] != null) return FONT_SIZE_KEYWORDS[s];
+    var m = /^([0-9]*\.?[0-9]+)(px|pt|pc|in|cm|mm|em|rem|%|ex|ch)?$/.exec(s);
+    if (!m) return null;
+    var n = parseFloat(m[1]);
+    switch (m[2] || 'px') {
+      case 'px': return n;
+      case 'pt': return n * 4 / 3;
+      case 'pc': return n * 16;
+      case 'in': return n * 96;
+      case 'cm': return n * 96 / 2.54;
+      case 'mm': return n * 96 / 25.4;
+      case 'em': return n * parentPx;
+      case 'rem': return n * 16;
+      case '%': return parentPx * n / 100;
+      case 'ex': case 'ch': return n * parentPx * 0.5;
+    }
+    return null;
+  }
+
+  function fontPxOf(el) {
+    if (!el || el.nodeType !== 1) return 16;
+    var parentPx = el.parentElement ? fontPxOf(el.parentElement) : 16;
+    var tag = (el.tagName || '').toUpperCase();
+    var px = null;
+    if (tag === 'BIG') px = parentPx * 1.2;
+    else if (tag === 'SMALL') px = parentPx / 1.2;
+    else if (tag === 'SUP' || tag === 'SUB') px = parentPx * 0.75;
+    var css = cssCascade(el, 'fontSize', epubAllRules);
+    if (css != null) {
+      var v = parseFontSizeValue(css, parentPx);
+      if (v != null) px = v;
+    }
+    if (el.style) {
+      var inline = el.style.getPropertyValue('font-size');
+      if (inline) {
+        var v2 = parseFontSizeValue(inline, parentPx);
+        if (v2 != null) px = v2;
+      }
+    }
+    if (px == null) px = parentPx;
+    var hs = HEADING_SCALE[tag];
+    if (hs) px = Math.max(px, parentPx * hs);
+    return px;
+  }
+
+  function fontWeightIsBold(value) {
+    var s = String(value).trim().toLowerCase();
+    if (s === 'bold' || s === 'bolder') return true;
+    var n = parseFloat(s);
+    return !isNaN(n) && n >= 600;
+  }
+
+  function boldOf(el) {
+    var node = el;
+    while (node && node.nodeType === 1) {
+      var tag = (node.tagName || '').toUpperCase();
+      if (tag === 'B' || tag === 'STRONG' || tag === 'TH' || HEADING_SCALE[tag]) return true;
+      var w = null;
+      if (node.style) {
+        var inline = node.style.getPropertyValue('font-weight');
+        if (inline) w = inline;
+      }
+      if (w == null) w = cssCascade(node, 'fontWeight', epubAllRules);
+      if (w != null) return fontWeightIsBold(w);
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function emphasisOf(el) {
+    var node = el;
+    while (node && node.nodeType === 1) {
+      var styleAttr = (node.getAttribute && node.getAttribute('style')) || '';
+      if (/text-emphasis/.test(styleAttr) &&
+        !/text-emphasis[a-z-]*\s*:\s*none/.test(styleAttr)) return true;
+      if (cssCascade(node, 'textEmphasis', epubAllRules) != null) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  // <a> のリンク先を（章インデックス, フラグメント）へ解決する。
+  // 外部 URL と、本の章に含まれないファイルへのリンクは対象外（null）。
+  function epubLinkTarget(a, baseDir, chapterIndex, chapterIndexByPath) {
+    var href = a.getAttribute('href');
+    if (!href) return null;
+    if (/^(https?:|mailto:|tel:|javascript:|data:)/i.test(href)) return null;
+    var hashIdx = href.indexOf('#');
+    var pathPart = hashIdx >= 0 ? href.substring(0, hashIdx) : href;
+    var fragment = hashIdx >= 0 ? href.substring(hashIdx + 1) : '';
+    try { fragment = decodeURIComponent(fragment); } catch (e) { /* そのまま */ }
+    var chapter = chapterIndex;
+    if (pathPart) {
+      var resolved = resolveEpubPath(baseDir, pathPart);
+      if (chapterIndexByPath[resolved] == null) return null;
+      chapter = chapterIndexByPath[resolved];
+    }
+    var type = a.getAttribute('epub:type') || '';
+    return { chapter: chapter, fragment: fragment, noteref: /noteref/.test(type) };
   }
 
   // ---- EPUB：章（XHTML）から段落を取り出す -------------------------------
@@ -255,13 +542,54 @@
   // テキスト段落 {html} と画像 {image} の並びにする。段落の途中に
   // 画像があれば、その位置で段落が分かれて間に画像が入る。
   // 解決できない画像はその画像だけを落とし、前後の文はつながったまま残る。
-  function splitBlockSegments(el, baseDir) {
+  // テキストは（サイズ倍率・太字・傍点・リンク）の文脈が等しいランに
+  // まとめ、文脈が付いたランは目印 span（data-vr-*）で包んで段落 HTML に
+  // 埋め込む。extractEpubGroups がそれを読んでブロックへ反映する。
+  var epubBasePx = 16;
+
+  function clampScale(x) {
+    var r = Math.round(x * 1000) / 1000;
+    return Math.min(2.5, Math.max(0.6, r));
+  }
+
+  function splitBlockSegments(el, baseDir, chapterIndex, chapterIndexByPath) {
     var items = [];
-    var buf = '';
+    var runs = [];
+    var cur = null;
+    function sameCtx(a, b) {
+      return a.scale === b.scale && a.bold === b.bold &&
+        a.emph === b.emph && a.link === b.link;
+    }
+    function pushRun(kind, value, ctx) {
+      if (cur && cur.kind === kind && sameCtx(cur.ctx, ctx)) {
+        if (kind === 'text') cur.text += value;
+        else cur.html += value;
+        return;
+      }
+      cur = kind === 'text'
+        ? { kind: kind, text: value, html: '', ctx: ctx }
+        : { kind: kind, text: '', html: value, ctx: ctx };
+      runs.push(cur);
+    }
+    function serializeRun(r) {
+      var inner = r.kind === 'html' ? r.html : escapeChapterText(r.text);
+      var c = r.ctx;
+      if (!c || (c.scale === 1 && !c.bold && !c.emph && !c.link)) return inner;
+      var attrs = '';
+      if (c.scale !== 1) attrs += ' data-vr-scale="' + c.scale + '"';
+      if (c.bold) attrs += ' data-vr-bold="1"';
+      if (c.emph) attrs += ' data-vr-emph="1"';
+      if (c.link) {
+        attrs += ' data-vr-link="' + encodeURIComponent(JSON.stringify(c.link)) + '"';
+      }
+      return '<span' + attrs + '>' + inner + '</span>';
+    }
     function flushText() {
-      var clean = buf;
-      buf = '';
-      if (chapterTextOnly(clean)) items.push({ html: clean });
+      if (!runs.length) return;
+      var html = runs.map(serializeRun).join('');
+      runs = [];
+      cur = null;
+      if (chapterTextOnly(html)) items.push({ html: html });
     }
     function emitImage(src) {
       var dataUri = lookupEpubImage(baseDir, src);
@@ -269,40 +597,50 @@
       flushText();
       items.push({ image: dataUri });
     }
-    function containsImage(node) {
-      return !!(node.querySelector &&
-        (node.querySelector('img') || node.querySelector('image')));
+    function elementCtx(node, link) {
+      return {
+        scale: clampScale(fontPxOf(node) / epubBasePx),
+        bold: boldOf(node),
+        emph: emphasisOf(node),
+        link: link || null
+      };
     }
-    function walk(node) {
+    function walkChildren(node, ctx) {
       var children = node.childNodes;
       for (var i = 0; i < children.length; i++) {
-        var child = children[i];
-        if (child.nodeType === 3) {
-          buf += escapeChapterText(child.textContent);
-        } else if (child.nodeType === 1) {
-          var tag = (child.tagName || '').toUpperCase();
-          if (tag === 'BR') {
-            buf += '<br>';
-          } else if (tag === 'IMG') {
-            emitImage(epubImgSrc(child));
-          } else if (tag === 'SVG') {
-            emitImage(epubSvgSrc(child));
-          } else if (tag === 'IMAGE') {
-            emitImage(child.getAttribute('href') || child.getAttribute('xlink:href'));
-          } else if (tag === 'RUBY' || tag === 'RT' || tag === 'RP') {
-            buf += '<' + tag.toLowerCase() + '>' + sanitizeChapterNode(child) +
-              '</' + tag.toLowerCase() + '>';
-          } else if (EPUB_SKIP_TAGS[tag]) {
-            // 表・スクリプトなどは対象外
-          } else if (containsImage(child)) {
-            walk(child);
-          } else {
-            buf += sanitizeChapterNode(child);
-          }
-        }
+        walk(children[i], ctx);
       }
     }
-    walk(el);
+    function walk(node, ctx) {
+      if (node.nodeType === 3) {
+        pushRun('text', node.textContent, ctx);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      var tag = (node.tagName || '').toUpperCase();
+      if (tag === 'BR') {
+        pushRun('html', '<br>', ctx);
+      } else if (tag === 'IMG') {
+        emitImage(epubImgSrc(node));
+      } else if (tag === 'SVG') {
+        emitImage(epubSvgSrc(node));
+      } else if (tag === 'IMAGE') {
+        emitImage(node.getAttribute('href') || node.getAttribute('xlink:href'));
+      } else if (tag === 'RUBY' || tag === 'RT' || tag === 'RP') {
+        pushRun('html', '<' + tag.toLowerCase() + '>' + sanitizeChapterNode(node) +
+          '</' + tag.toLowerCase() + '>', ctx);
+      } else if (EPUB_SKIP_TAGS[tag]) {
+        // 表・スクリプトなどは対象外
+      } else {
+        var childCtx = elementCtx(node, ctx.link);
+        if (tag === 'A') {
+          var target = epubLinkTarget(node, baseDir, chapterIndex, chapterIndexByPath);
+          if (target) childCtx.link = target;
+        }
+        walkChildren(node, childCtx);
+      }
+    }
+    walkChildren(el, elementCtx(el, null));
     flushText();
     return items;
   }
@@ -322,29 +660,77 @@
     return true;
   }
 
-  function extractParagraphsFromChapter(chapter) {
+  // 章を段落へ分解する。戻り値は { items, firstHeading, idInfo, idIndex }。
+  // idInfo/idIndex はリンク先（id 属性つき要素）の本文テキストと、その
+  // 要素を含む段落の章内インデックス（脚注ポップアップ・本文内ジャンプ用）。
+  function extractParagraphsFromChapter(chapter, chapterIndex, chapterIndexByPath) {
     var html = typeof chapter === 'string' ? chapter : chapter.html;
     var baseDir = epubChapterDir(typeof chapter === 'string' ? '' : chapter.base);
     var doc = new DOMParser().parseFromString(html, 'text/html');
-    if (!doc || !doc.body) return [];
+    if (!doc || !doc.body) return { items: [], firstHeading: null, idInfo: {}, idIndex: {} };
+    // カスケード対象は「書籍 CSS + この章の <style>」
+    var chapterCss = '';
+    doc.querySelectorAll('style').forEach(function (s) {
+      chapterCss += (s.textContent || '') + '\n';
+    });
+    epubAllRules = epubCssRules.concat(parseCssRules(chapterCss));
+    try {
+      epubBasePx = fontPxOf(doc.body) || 16;
+    } catch (e) {
+      epubBasePx = 16;
+    }
     var candidates = [];
     doc.body.querySelectorAll(EPUB_BLOCK_SELECTOR + ', div').forEach(function (el) {
       if (isEpubCandidate(el)) candidates.push(el);
     });
     var candidateSet = new Set(candidates);
+    var firstHeading = null;
+    for (var ci = 0; ci < candidates.length; ci++) {
+      var ctag = (candidates[ci].tagName || '').toUpperCase();
+      if (ctag === 'H1' || ctag === 'H2') {
+        var htext = (candidates[ci].textContent || '').replace(/\s+/g, ' ').trim();
+        if (htext) {
+          firstHeading = htext.slice(0, 80);
+          break;
+        }
+      }
+    }
+    var idInfo = {};
+    doc.body.querySelectorAll('[id]').forEach(function (el) {
+      var key = chapterIndex + '#' + el.getAttribute('id');
+      if (!(key in idInfo)) {
+        idInfo[key] = {
+          text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+          tag: (el.tagName || '').toUpperCase()
+        };
+      }
+    });
     var consumed = new Set();
     function markConsumed(el) {
       consumed.add(el);
       el.querySelectorAll('*').forEach(function (d) { consumed.add(d); });
     }
     var items = [];
+    var idIndex = {};
+    function recordIds(el, itemIndex) {
+      var targets = [el];
+      el.querySelectorAll('[id]').forEach(function (d) { targets.push(d); });
+      targets.forEach(function (t) {
+        var id = t.getAttribute && t.getAttribute('id');
+        if (!id) return;
+        var key = chapterIndex + '#' + id;
+        if (!(key in idIndex)) idIndex[key] = itemIndex;
+      });
+    }
     // 文書順に走査する。候補ブロックはセグメント化し、候補の外にある
     // 画像（ブロック要素に包まれていないもの）はその位置で拾う。
     doc.body.querySelectorAll('*').forEach(function (el) {
       if (consumed.has(el)) return;
       var tag = (el.tagName || '').toUpperCase();
       if (candidateSet.has(el)) {
-        splitBlockSegments(el, baseDir).forEach(function (item) { items.push(item); });
+        recordIds(el, items.length);
+        splitBlockSegments(el, baseDir, chapterIndex, chapterIndexByPath)
+          .forEach(function (item) { items.push(item); });
         markConsumed(el);
       } else if (tag === 'IMG') {
         var dataUri = lookupEpubImage(baseDir, epubImgSrc(el));
@@ -355,38 +741,60 @@
           items.push({ image: svgUri });
           markConsumed(el);
         }
+      } else if (el.getAttribute && el.getAttribute('id')) {
+        // 候補の外にある id つき要素（section 等）は次の段落を指す
+        recordIds(el, items.length);
       }
     });
-    return items;
+    return { items: items, firstHeading: firstHeading, idInfo: idInfo, idIndex: idIndex };
   }
 
   function isBlankGlyph(g) {
     return g === ' ' || g === '\t' || g === '\n' || g === '　';
   }
 
-  // EPUB 段落要素から、ルビ情報を保持してグループを取り出す。
-  // 基底テキストの書記素位置でルビ範囲を記録する（エンジンの runs は
-  // 改行を除く書記素と 1:1 に対応する）。
+  // EPUB 段落要素から、ルビ情報と書式文脈（サイズ倍率・太字・傍点・
+  // リンク）を保持してグループを取り出す。基底テキストの書記素位置で
+  // 範囲を記録する（エンジンの runs は改行を除く書記素と 1:1 に対応
+  // する）。戻り値: { groups, extras }。extras は平坦化したブロック順に
+  // 対応し、{ scale, bold, rubies, emphases, links } を持つ。
   function extractEpubGroups(container) {
     var glyphs = [];
+    var gScales = [];
+    var gBolds = [];
+    var gEmphs = [];
+    var gLinks = [];
     var rubyGroups = [];
     var glyphCount = 0;
-    function appendText(s) {
+    function appendText(s, ctx) {
       var parts = graphemeSegments(s.replace(/\u00A0/g, ' '));
-      for (var i = 0; i < parts.length; i++) glyphs.push(parts[i]);
+      for (var i = 0; i < parts.length; i++) {
+        glyphs.push(parts[i]);
+        gScales.push(ctx.scale);
+        gBolds.push(ctx.bold);
+        gEmphs.push(ctx.emph);
+        gLinks.push(ctx.link);
+      }
       glyphCount += parts.length;
     }
-    function walk(node) {
+    function pushGlyph(g, ctx) {
+      glyphs.push(g);
+      gScales.push(ctx.scale);
+      gBolds.push(ctx.bold);
+      gEmphs.push(ctx.emph);
+      gLinks.push(ctx.link);
+      glyphCount++;
+    }
+    function walk(node, ctx) {
       var children = node.childNodes;
       for (var i = 0; i < children.length; i++) {
         var child = children[i];
         if (child.nodeType === 3) {
-          appendText(child.textContent);
+          appendText(child.textContent, ctx);
         } else if (child.nodeType === 1) {
           var tag = child.tagName;
           if (tag === 'BR') {
-            glyphs.push('\n');
-            glyphCount++;
+            pushGlyph('\n', ctx);
           } else if (tag === 'RUBY') {
             var base = '';
             var reading = '';
@@ -402,20 +810,38 @@
               }
             }
             var start = glyphCount;
-            appendText(base);
+            appendText(base, ctx);
             if (reading && glyphCount > start) {
               rubyGroups.push({ start: start, end: glyphCount, reading: reading });
             }
           } else if (tag === 'RT' || tag === 'RP') {
             // 単独の rt/rp は読みとして扱わない
+          } else if (tag === 'SPAN') {
+            var childCtx = {
+              scale: ctx.scale, bold: ctx.bold, emph: ctx.emph, link: ctx.link
+            };
+            var scaleAttr = child.getAttribute('data-vr-scale');
+            if (scaleAttr) {
+              var parsed = parseFloat(scaleAttr);
+              if (!isNaN(parsed)) childCtx.scale = clampScale(parsed);
+            }
+            if (child.getAttribute('data-vr-bold')) childCtx.bold = true;
+            if (child.getAttribute('data-vr-emph')) childCtx.emph = true;
+            var linkAttr = child.getAttribute('data-vr-link');
+            if (linkAttr) {
+              try {
+                childCtx.link = JSON.parse(decodeURIComponent(linkAttr));
+              } catch (e) { /* リンクとして扱わない */ }
+            }
+            walk(child, childCtx);
           } else {
-            walk(child);
+            walk(child, ctx);
           }
         }
       }
     }
-    walk(container);
-    // 段落分割（空行区切り）を書記素空間で行い、ルビ範囲を各段落へ移す
+    walk(container, { scale: 1, bold: false, emph: false, link: null });
+    // 段落分割（空行区切り）を書記素空間で行い、範囲を各段落へ移す
     var paras = [];
     var cur = [];
     var curStart = 0;
@@ -425,7 +851,7 @@
       while (s < e && isBlankGlyph(cur[s])) s++;
       while (e > s && isBlankGlyph(cur[e - 1])) e--;
       if (e > s) {
-        paras.push({ start: curStart + s, text: cur.slice(s, e).join('') });
+        paras.push({ start: curStart + s, end: curStart + e, text: cur.slice(s, e).join('') });
       }
       cur = [];
     }
@@ -444,16 +870,67 @@
       cur.push(g);
     }
     flushPara();
-    var groups = [paras.map(function (p) { return p.text; })];
-    var rubies = paras.map(function (p) {
-      var pEnd = p.start + graphemeSegments(p.text).length;
-      return rubyGroups
-        .filter(function (rg) { return rg.start >= p.start && rg.end <= pEnd; })
+    // 段落内を文脈が等しいランに分け、各ランを1ブロックにする
+    var blockTexts = [];
+    var extras = [];
+    paras.forEach(function (p) {
+      var pRubies = rubyGroups
+        .filter(function (rg) { return rg.start >= p.start && rg.end <= p.end; })
         .map(function (rg) {
           return { start: rg.start - p.start, end: rg.end - p.start, reading: rg.reading };
         });
+      var len = p.end - p.start;
+      var i = 0;
+      while (i < len) {
+        var gi = p.start + i;
+        var j = i + 1;
+        while (j < len) {
+          var gj = p.start + j;
+          if (gScales[gj] !== gScales[gi] || gBolds[gj] !== gBolds[gi] ||
+            gEmphs[gj] !== gEmphs[gi] || gLinks[gj] !== gLinks[gi]) break;
+          j++;
+        }
+        // ラン内のルビ・傍点・リンク範囲（ラン相対）
+        var rubies = pRubies
+          .filter(function (rg) { return rg.start >= i && rg.end <= j; })
+          .map(function (rg) {
+            return { start: rg.start - i, end: rg.end - i, reading: rg.reading };
+          });
+        var emphases = [];
+        var links = [];
+        var t = i;
+        while (t < j) {
+          if (gEmphs[p.start + t]) {
+            var es = t;
+            while (t < j && gEmphs[p.start + t]) t++;
+            emphases.push({ start: es - i, end: t - i });
+          } else {
+            t++;
+          }
+        }
+        t = i;
+        while (t < j) {
+          var linkObj = gLinks[p.start + t];
+          if (linkObj) {
+            var ls = t;
+            while (t < j && gLinks[p.start + t] === linkObj) t++;
+            links.push({ start: ls - i, end: t - i, link: linkObj });
+          } else {
+            t++;
+          }
+        }
+        blockTexts.push(glyphs.slice(gi, p.start + j).join(''));
+        extras.push({
+          scale: gScales[gi],
+          bold: gBolds[gi],
+          rubies: rubies.length ? rubies : null,
+          emphases: emphases.length ? emphases : null,
+          links: links.length ? links : null
+        });
+        i = j;
+      }
     });
-    return { groups: groups, rubies: rubies };
+    return { groups: [blockTexts], extras: extras };
   }
 
   function loadEngine() {
@@ -468,7 +945,8 @@
   }
 
   // 1段落分の DOM（フォールバック表示＋エンジン描画先）
-  function buildBlock(text, rubyGroups) {
+  // extra（EPUB のみ）: { scale, bold, rubies, emphases, links }
+  function buildBlock(text, extra) {
     var blockEl = document.createElement('div');
     blockEl.className = 'vr-block';
     var fallback = document.createElement('div');
@@ -481,7 +959,12 @@
     blockEl.appendChild(stone);
     return {
       el: blockEl, fallback: fallback, stone: stone, text: text, handle: null,
-      lastLayout: null, rubyGroups: rubyGroups || null
+      lastLayout: null,
+      rubyGroups: extra && extra.rubies ? extra.rubies : null,
+      scale: extra && extra.scale ? extra.scale : 1,
+      bold: !!(extra && extra.bold),
+      emphases: extra && extra.emphases ? extra.emphases : null,
+      links: extra && extra.links ? extra.links : null
     };
   }
 
@@ -503,10 +986,10 @@
   function createView(envClass) {
     var back = document.createElement('div');
     back.id = 'vr-back';
-    back.className = envClass + (VERTICAL ? ' vr-mode-vertical' : ' vr-mode-horizontal');
+    back.className = envClass + (isVertical() ? ' vr-mode-vertical' : ' vr-mode-horizontal');
     var flow = document.createElement('div');
     flow.id = 'vr-flow';
-    flow.className = VERTICAL ? 'vr-vertical' : 'vr-horizontal';
+    flow.className = isVertical() ? 'vr-vertical' : 'vr-horizontal';
     flow.setAttribute('role', 'region');
     flow.setAttribute('aria-label', 'カードのテキスト');
     var wrap = document.createElement('div');
@@ -518,8 +1001,8 @@
 
   // モード切替時にビューのクラス（方向）を現在の設定へ合わせる
   function syncViewMode(view) {
-    view.back.className = view.back.className.replace(/vr-mode-(vertical|horizontal)/, VERTICAL ? 'vr-mode-vertical' : 'vr-mode-horizontal');
-    view.flow.className = VERTICAL ? 'vr-vertical' : 'vr-horizontal';
+    view.back.className = view.back.className.replace(/vr-mode-(vertical|horizontal)/, isVertical() ? 'vr-mode-vertical' : 'vr-mode-horizontal');
+    view.flow.className = isVertical() ? 'vr-vertical' : 'vr-horizontal';
   }
 
   // 内容が差し替わった直後の描画でのみ、スクロール位置を表示の先頭へ戻す
@@ -534,7 +1017,7 @@
     if (answerEl && view.flow.contains(answerEl)) {
       var flowRect = view.flow.getBoundingClientRect();
       var rect = answerEl.getBoundingClientRect();
-      if (VERTICAL) {
+      if (isVertical()) {
         // 裏ブロック右端の読み座標（フロー右端からの距離）まで進める
         var pos = -view.flow.scrollLeft + (flowRect.right - rect.right);
         var max = Math.max(0, view.flow.scrollWidth - view.flow.clientWidth);
@@ -546,7 +1029,7 @@
       }
       return;
     }
-    if (VERTICAL) {
+    if (isVertical()) {
       view.flow.scrollLeft = 0;
     } else {
       view.flow.scrollTop = 0;
@@ -576,7 +1059,10 @@
     });
     var layer = document.createElement('div');
     layer.className = 'vr-ruby-layer';
-    var rubySize = CONFIG.fontSize * 0.5;
+    // ルビの大きさと列ピッチは、そのブロック自身の文字サイズ基準
+    // （見出し内では見出しサイズの半分になる）
+    var blockFontSize = CONFIG.fontSize * (block.scale || 1);
+    var rubySize = blockFontSize * 0.5;
     block.rubyGroups.forEach(function (group) {
       var runs = glyphs.slice(group.start, group.end);
       if (!runs.length) return;
@@ -601,19 +1087,19 @@
           : Math.round(readingChars.length * seg.length / runs.length);
         var segReading = readingChars.slice(allocated, allocated + Math.max(take, 0));
         allocated += segReading.length;
-        placeRubySegment(layer, seg, segReading, rubySize);
+        placeRubySegment(layer, seg, segReading, rubySize, blockFontSize);
       });
     });
     block.stone.appendChild(layer);
   }
 
-  function placeRubySegment(layer, seg, chars, rubySize) {
+  function placeRubySegment(layer, seg, chars, rubySize, blockFontSize) {
     var first = seg[0].frame;
     var last = seg[seg.length - 1].frame;
     var i, span, cell, center;
-    if (VERTICAL) {
+    if (isVertical()) {
       // 読みは本文列の右側（列間スペースの中央）に置く
-      var pitch = CONFIG.fontSize * CONFIG.lineHeightScale;
+      var pitch = blockFontSize * CONFIG.lineHeightScale;
       center = first.x + first.width + (pitch - first.width) / 2;
       span = (last.y + last.height) - first.y;
       cell = span / chars.length;
@@ -640,12 +1126,60 @@
     layer.appendChild(span);
   }
 
+  // 傍点：ルビと同じ仕組み（エンジンのグリフ座標）で、対象グリフの
+  // そばに点を自前描画する。縦書きでは列の右側（ルビと同じ側）、
+  // 横書きでは行の上に置く。ルビと重なる場合は重なって表示される。
+  function drawEmphasis(block) {
+    var old = block.stone.querySelector('.vr-emphasis-layer');
+    if (old) old.remove();
+    if (!block.emphases || !block.emphases.length || !block.lastLayout) return;
+    var glyphs = [];
+    block.lastLayout.runs.forEach(function (run) {
+      if (!run.isNewline) glyphs.push(run);
+    });
+    var layer = document.createElement('div');
+    layer.className = 'vr-emphasis-layer';
+    var fontSize = CONFIG.fontSize * (block.scale || 1);
+    var dot = Math.max(3, fontSize * 0.16);
+    var pitch = fontSize * CONFIG.lineHeightScale;
+    var vertical = isVertical();
+    block.emphases.forEach(function (range) {
+      for (var i = range.start; i < range.end; i++) {
+        var run = glyphs[i];
+        if (!run) continue;
+        var f = run.frame;
+        var span = document.createElement('span');
+        span.className = 'vr-emphasis-dot';
+        var cx;
+        var cy;
+        if (vertical) {
+          cx = f.x + f.width + (pitch - f.width) / 2;
+          cy = f.y + f.height / 2;
+        } else {
+          cx = f.x + f.width / 2;
+          cy = f.y - fontSize * 0.35;
+        }
+        span.style.left = cx + 'px';
+        span.style.top = cy + 'px';
+        span.style.width = dot + 'px';
+        span.style.height = dot + 'px';
+        layer.appendChild(span);
+      }
+    });
+    block.stone.appendChild(layer);
+  }
+
   function renderView(view) {
     if (view.renderQueued) return;
     view.renderQueued = true;
     requestAnimationFrame(async function () {
       view.renderQueued = false;
       try {
+        // フォールバック表示でもブロックの倍率・太字が効くようにする
+        view.blocks.forEach(function (block) {
+          block.fallback.style.fontSize = (CONFIG.fontSize * (block.scale || 1)) + 'px';
+          block.fallback.style.fontWeight = block.bold ? '700' : '';
+        });
         if (!mountStoneText) {
           view.blocks.forEach(showFallback);
           return;
@@ -659,8 +1193,14 @@
             new Promise(function (resolve) { setTimeout(resolve, 300); })
           ]);
         } catch (e) { /* 端末フォントで継続 */ }
+        var vertical = isVertical();
         var height = view.flow.clientHeight;
-        if (VERTICAL) {
+        // 高さの差し引きは、最も大きいブロックの文字サイズ基準にする
+        var maxScale = 1;
+        view.blocks.forEach(function (b) {
+          if (b.scale && b.scale > maxScale) maxScale = b.scale;
+        });
+        if (vertical) {
           // 縦書きの安全マージン：エンジンはグリフのフレームが渡した高さに
           // 収まるよう列を組むが、実際の描画は baseline（frame の上端 +
           // fontSize - 0.12em。0.12 はエンジン内蔵の descent 比率）から
@@ -670,22 +1210,31 @@
           // いっぱいに組むと、その超過分が #vr-flow の下端で切れてしまう
           // （実測：余裕が約 2.7px しかない）。渡す高さから fontSize * 0.75
           // を差し引き、描画全体が組版領域内に収まるようにする。
-          height = Math.max(0, height - Math.ceil(CONFIG.fontSize * 0.75));
+          height = Math.max(0, height - Math.ceil(CONFIG.fontSize * maxScale * 0.75));
         }
         var width = view.flow.clientWidth;
         var successes = 0;
         view.blocks.forEach(function (block) {
+          var blockFontSize = CONFIG.fontSize * (block.scale || 1);
+          var japanese = { family: CONFIG.fontFamily, scale: 1 };
+          var latin = { family: CONFIG.fontFamily, scale: CONFIG.latinScale };
+          if (block.bold) {
+            // エンジンのフォント解決は weight を受け付ける。同梱フォントは
+            // Regular のみのため、実表示では合成太字になる場合がある。
+            japanese.weight = 'bold';
+            latin.weight = 'bold';
+          }
           var options = {
             text: block.text,
-            direction: VERTICAL ? 'tbRl' : 'lrTb',
-            width: VERTICAL ? 'auto' : width,
-            height: VERTICAL ? height : 'auto',
-            fontSize: CONFIG.fontSize,
+            direction: vertical ? 'tbRl' : 'lrTb',
+            width: vertical ? 'auto' : width,
+            height: vertical ? height : 'auto',
+            fontSize: blockFontSize,
             lineHeightScale: CONFIG.lineHeightScale,
             letterSpacing: CONFIG.letterSpacing,
             fonts: {
-              japanese: { family: CONFIG.fontFamily, scale: 1 },
-              latin: { family: CONFIG.fontFamily, scale: CONFIG.latinScale }
+              japanese: japanese,
+              latin: latin
             },
             kinsoku: true,
             punctuationMode: 'stone',
@@ -701,6 +1250,7 @@
                   block.lastLayout = layout;
                   showStone(block);
                   drawRuby(block);
+                  drawEmphasis(block);
                   if (view.pendingScrollReset) resetScrollToStart(view);
                 }
               }));
@@ -728,8 +1278,8 @@
   }
 
   // グループ群を組み立て直す（グループ間にだけ区切り線を入れる）
-  // rubyGroupsList（任意）: 平坦化したブロック順に対応するルビ範囲の配列
-  function setBlocks(view, groups, rubyGroupsList) {
+  // extrasList（任意）: 平坦化したブロック順に対応する書式情報の配列
+  function setBlocks(view, groups, extrasList) {
     view.blocks.forEach(destroyBlock);
     view.blocks = [];
     view.groups = groups;
@@ -747,9 +1297,9 @@
         view.wrap.appendChild(divider);
       }
       paras.forEach(function (text) {
-        var rubies = rubyGroupsList ? rubyGroupsList[flatIndex] : null;
+        var extra = extrasList ? extrasList[flatIndex] : null;
         flatIndex++;
-        var block = buildBlock(text, rubies);
+        var block = buildBlock(text, extra);
         if (groupIndex === answerGroup && !view.answerBlock) view.answerBlock = block.el;
         view.blocks.push(block);
         view.wrap.appendChild(block.el);
@@ -965,6 +1515,7 @@
       if (!epub || !epub.active) return;
       var clamped = Math.max(0, Math.min(index, epub.paragraphs.length - 1));
       if (clamped === epub.index && qa.querySelector('#vr-epub-content')) return;
+      hideEpubNote();
       epub.index = clamped;
       epubNotify('save/' + epub.index);
       feedEpubParagraph();
@@ -984,12 +1535,113 @@
         ind.className = 'vr-epub-indicator';
         view.back.appendChild(ind);
       }
-      ind.textContent = (epub.index + 1) + ' / ' + epub.paragraphs.length;
+      ind.textContent = epubIndicatorText();
       ind.classList.add('vr-show');
       if (epubIndicatorTimer) clearTimeout(epubIndicatorTimer);
       epubIndicatorTimer = setTimeout(function () {
         ind.classList.remove('vr-show');
       }, 1100);
+    }
+
+    // 位置チップの文面。今いる章の名前が分かれば併記する。
+    function epubIndicatorText() {
+      var item = epub.paragraphs[epub.index];
+      var chapterTitle = null;
+      if (item && epub.chapterTitles && item.chapter != null && item.chapter >= 0) {
+        chapterTitle = epub.chapterTitles[item.chapter];
+      }
+      var pos = (epub.index + 1) + ' / ' + epub.paragraphs.length;
+      return chapterTitle ? chapterTitle + '　' + pos : pos;
+    }
+
+    // ---- EPUB：脚注ポップアップ -----------------------------------------
+    // 注の内容は、位置チップと同じ考え方で一時表示する（常駐UIなし）。
+    // タップで閉じ、段落移動でも閉じる。自動でも消える。
+    var epubNoteTimer = null;
+    function showEpubNote(text) {
+      if (!view || !text) return;
+      var note = view.back.querySelector('.vr-epub-note');
+      if (!note) {
+        note = document.createElement('div');
+        note.className = 'vr-epub-note';
+        view.back.appendChild(note);
+      }
+      note.textContent = text;
+      note.classList.add('vr-show');
+      if (epubNoteTimer) clearTimeout(epubNoteTimer);
+      epubNoteTimer = setTimeout(hideEpubNote, 8000);
+    }
+
+    function hideEpubNote() {
+      if (epubNoteTimer) {
+        clearTimeout(epubNoteTimer);
+        epubNoteTimer = null;
+      }
+      if (!view) return;
+      var note = view.back.querySelector('.vr-epub-note');
+      if (note) note.classList.remove('vr-show');
+    }
+
+    // ---- EPUB：本文タップ（脚注・リンク） -------------------------------
+    // 組版結果は SVG のため、タップ位置をエンジンのグリフ座標へ
+    // 逆引きしてリンク範囲に当たったかを判定する（ルビと同じ座標系）。
+    function handleEpubTap(t) {
+      if (!view) return;
+      var note = view.back.querySelector('.vr-epub-note');
+      if (note && note.classList.contains('vr-show')) {
+        hideEpubNote();
+        return;
+      }
+      for (var bi = 0; bi < view.blocks.length; bi++) {
+        var block = view.blocks[bi];
+        if (!block.links || !block.links.length || !block.lastLayout) continue;
+        var rect = block.stone.getBoundingClientRect();
+        var lx = t.clientX - rect.left;
+        var ly = t.clientY - rect.top;
+        var glyphs = [];
+        block.lastLayout.runs.forEach(function (run) {
+          if (!run.isNewline) glyphs.push(run);
+        });
+        for (var gi = 0; gi < glyphs.length; gi++) {
+          var f = glyphs[gi].frame;
+          if (lx >= f.x && lx < f.x + f.width && ly >= f.y && ly < f.y + f.height) {
+            for (var li = 0; li < block.links.length; li++) {
+              var range = block.links[li];
+              if (gi >= range.start && gi < range.end) {
+                activateEpubLink(range.link);
+                return;
+              }
+            }
+            return; // グリフは特定できたがリンク範囲外
+          }
+        }
+      }
+    }
+
+    function activateEpubLink(link) {
+      if (!link || !epub) return;
+      var key = link.chapter + '#' + link.fragment;
+      var info = link.fragment ? epubIdInfo[key] : null;
+      var isNote = link.noteref ||
+        (info && (info.tag === 'ASIDE' || /note|footnote/i.test(link.fragment || '')));
+      if (isNote && info && info.text) {
+        showEpubNote(info.text);
+        return;
+      }
+      var target = link.fragment ? epubIdIndex[key] : null;
+      if (typeof target === 'number') {
+        epubGoTo(target);
+        return;
+      }
+      var current = epub.paragraphs[epub.index];
+      var currentChapter = current ? current.chapter : null;
+      if (link.chapter != null && link.chapter !== currentChapter &&
+        typeof epubChapterStarts[link.chapter] === 'number') {
+        epubGoTo(epubChapterStarts[link.chapter]);
+        return;
+      }
+      // ジャンプ先が特定できない脚注的なリンクは、内容があれば表示する
+      if (info && info.text) showEpubNote(info.text);
     }
 
     // ---- EPUB：スワイプによる段落移動 -----------------------------------
@@ -1013,7 +1665,7 @@
     function epubScrollSnapshot() {
       if (!view) return null;
       var flow = view.flow;
-      if (VERTICAL) {
+      if (isVertical()) {
         return { pos: -flow.scrollLeft, max: flow.scrollWidth - flow.clientWidth };
       }
       return { pos: flow.scrollTop, max: flow.scrollHeight - flow.clientHeight };
@@ -1027,7 +1679,10 @@
       if (!t.target || !view.flow.contains(t.target)) return;
       var snap = epubScrollSnapshot();
       if (!snap) return;
-      epubTouch = { x: t.pageX, y: t.pageY, pos: snap.pos, max: snap.max };
+      epubTouch = {
+        x: t.pageX, y: t.pageY, clientX: t.clientX, clientY: t.clientY,
+        time: Date.now(), pos: snap.pos, max: snap.max
+      };
     }
 
     function onEpubTouchEnd(e) {
@@ -1038,8 +1693,14 @@
       if (!t) return;
       var dx = t.pageX - start.x;
       var dy = t.pageY - start.y;
+      // ほぼ動いていない短いタッチはタップとして扱い、脚注リンク等を
+      // 判定する（スワイプ判定より先に行う）
+      if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && Date.now() - start.time < 500) {
+        handleEpubTap(t);
+        return;
+      }
       var eps = 1;
-      if (VERTICAL) {
+      if (isVertical()) {
         if (Math.abs(dx) < EPUB_SWIPE_MIN || Math.abs(dx) < Math.abs(dy) * 1.5) return;
         if (dx > 0 && start.pos >= start.max - eps) {
           epubGoTo(epub.index + 1);
@@ -1131,12 +1792,26 @@
         return;
       }
       var groups;
-      var blockRubies = null;
+      var blockExtras = null;
       if (epubContainer) {
-        // EPUB 段落はルビ情報を保持したまま取り出す
+        // EPUB 段落はルビ・書式情報を保持したまま取り出す
         var extracted = extractEpubGroups(epubContainer);
         groups = extracted.groups;
-        blockRubies = extracted.rubies;
+        blockExtras = extracted.extras;
+        // 章の最初の画面には章タイトルを先頭に含める（本文側が同じ
+        // 見出しを既に持っている場合は二重にしない）
+        var epubItemNow = epub.paragraphs[epub.index];
+        if (epubItemNow && epubItemNow.chapterStart && epubItemNow.chapterTitle &&
+          groups.length && groups[0]) {
+          var firstText = groups[0].length ? groups[0][0] : '';
+          var titleText = epubItemNow.chapterTitle;
+          if (firstText !== titleText && firstText.indexOf(titleText) !== 0) {
+            groups[0].unshift(titleText);
+            blockExtras.unshift({
+              scale: 1.4, bold: true, rubies: null, emphases: null, links: null
+            });
+          }
+        }
       } else {
         groups = splitGroups(extractText(holder));
       }
@@ -1165,7 +1840,7 @@
       document.documentElement.classList.add('vr-active');
       signature = sig;
       settledPlain = false;
-      setBlocks(view, groups, blockRubies);
+      setBlocks(view, groups, blockExtras);
       if (epub && epub.active && epub.index !== epubShownIndex) {
         // 段落が切り替わった時だけ、位置を一時表示する（常駐UIなし）
         epubShownIndex = epub.index;
@@ -1194,7 +1869,20 @@
         if (view) renderView(view);
       },
       enterEpub: enterEpub,
-      exitEpub: exitEpub
+      exitEpub: exitEpub,
+      // 目次からのジャンプ（Kotlin 側の目次ダイアログから呼ばれる）。
+      // フラグメントがあればその要素を含む段落へ、なければ章の先頭へ。
+      goToChapter: function (chapter, fragment) {
+        if (!epub || !epub.active) return;
+        var key = chapter + '#' + (fragment || '');
+        if (fragment && typeof epubIdIndex[key] === 'number') {
+          epubGoTo(epubIdIndex[key]);
+          return;
+        }
+        if (typeof epubChapterStarts[chapter] === 'number') {
+          epubGoTo(epubChapterStarts[chapter]);
+        }
+      }
     };
   }
 
@@ -1227,7 +1915,7 @@
       return undefined;
     }
     var eps = 1;
-    if (VERTICAL) {
+    if (isVertical()) {
       var max = flow.scrollWidth - flow.clientWidth;
       if (deltaX === 0) return max > 0 ? 'h' : null;
       // direction: rtl のため scrollLeft は 0 が開始位置、
@@ -1244,9 +1932,30 @@
   };
 
   // ---- EPUB の入口（Kotlin 側から呼ばれる） ------------------------------
-  // Kotlin 側は「章（+章ファイルのパス）→ 画像（パス -> data URI）→ 開始」の
-  // 順に渡す。章の受け付けが新しい本の先頭になるため、そこで画像マップを
-  // リセットする（前の本の画像が残らないように）。
+  // Kotlin 側は「CSS → 目次 → 章（+章ファイルのパス）→ 画像
+  // （パス -> data URI）→ 開始」の順に渡す。章の受け付けが新しい本の
+  // 先頭になるため、そこで画像マップをリセットする（前の本の画像が
+  // 残らないように）。CSS は本ごとに最低1回呼ばれる前提で、最初の
+  // 呼び出しで前書籍のルールを破棄する。
+  window.__vrEpubAddCss = function (cssText) {
+    if (!epubCssReceiving) {
+      epubCssRules = [];
+      epubCssReceiving = true;
+    }
+    if (typeof cssText === 'string' && cssText) {
+      epubCssRules = epubCssRules.concat(parseCssRules(cssText));
+    }
+  };
+
+  window.__vrEpubAddToc = function (json) {
+    try {
+      var parsed = JSON.parse(json);
+      epubPendingToc = Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      epubPendingToc = [];
+    }
+  };
+
   window.__vrEpubAddChapter = function (html, base) {
     if (typeof html !== 'string' || !html) return;
     if (!epubPendingChapters.length) epubImages = {};
@@ -1259,6 +1968,33 @@
     }
   };
 
+  // 本の向き指定を、章の html/body の inline style と CSS の
+  // writing-mode から推定する（spine の page-progression-direction が
+  // Kotlin から渡された場合はそちらが優先される）。
+  function detectBookDirection() {
+    for (var i = 0; i < epubPendingChapters.length && i < 3; i++) {
+      var doc = new DOMParser().parseFromString(epubPendingChapters[i].html, 'text/html');
+      if (!doc || !doc.documentElement) continue;
+      var chapterCss = '';
+      doc.querySelectorAll('style').forEach(function (s) {
+        chapterCss += (s.textContent || '') + '\n';
+      });
+      var rules = epubCssRules.concat(parseCssRules(chapterCss));
+      var els = [doc.documentElement, doc.body];
+      for (var j = 0; j < els.length; j++) {
+        var el = els[j];
+        if (!el) continue;
+        var wm = (el.style && el.style.getPropertyValue('writing-mode')) ||
+          cssCascade(el, 'writingMode', rules);
+        if (wm) {
+          if (/vertical/.test(wm)) return 'vertical';
+          if (/horizontal/.test(wm)) return 'horizontal';
+        }
+      }
+    }
+    return null;
+  }
+
   window.__vrEpubStart = function (payload) {
     if (!payload) return;
     if (document.getElementById('content')) {
@@ -1266,21 +2002,67 @@
       epubNotify('error/unsupported');
       return;
     }
+    var toc = epubPendingToc || [];
+    epubPendingToc = null;
+    epubDirection = payload.direction || detectBookDirection();
+    var chapterIndexByPath = {};
+    epubPendingChapters.forEach(function (ch, i) {
+      if (ch.base) chapterIndexByPath[ch.base] = i;
+    });
     var paragraphs = [];
-    epubPendingChapters.forEach(function (chapter) {
-      extractParagraphsFromChapter(chapter).forEach(function (p) {
-        paragraphs.push(p);
+    var chapterStarts = [];
+    var chapterTitles = [];
+    var idInfo = {};
+    var idIndex = {};
+    epubPendingChapters.forEach(function (chapter, ci) {
+      chapterStarts.push(paragraphs.length);
+      var result = extractParagraphsFromChapter(chapter, ci, chapterIndexByPath);
+      var tocTitle = null;
+      for (var ti = 0; ti < toc.length; ti++) {
+        if (toc[ti] && toc[ti].chapter === ci && toc[ti].title) {
+          tocTitle = toc[ti].title;
+          break;
+        }
+      }
+      var title = tocTitle || result.firstHeading || null;
+      chapterTitles.push(title);
+      result.items.forEach(function (item, ii) {
+        item.chapter = ci;
+        if (ii === 0) {
+          item.chapterStart = true;
+          item.chapterTitle = title;
+        }
+        paragraphs.push(item);
+      });
+      Object.assign(idInfo, result.idInfo);
+      var offset = chapterStarts[ci];
+      Object.keys(result.idIndex).forEach(function (k) {
+        idIndex[k] = result.idIndex[k] + offset;
       });
     });
     epubPendingChapters = [];
+    epubCssReceiving = false;
+    // 表紙：本の先頭が同じ画像でなければ、先頭の画面として差し込む
+    if (payload.cover && typeof payload.cover === 'string' && paragraphs.length) {
+      var first = paragraphs[0];
+      if (!(first && first.image === payload.cover)) {
+        paragraphs.unshift({ image: payload.cover, chapter: -1, cover: true });
+        chapterStarts = chapterStarts.map(function (n) { return n + 1; });
+        Object.keys(idIndex).forEach(function (k) { idIndex[k] += 1; });
+      }
+    }
     if (!paragraphs.length) {
       epubNotify('error/empty');
       return;
     }
+    epubIdInfo = idInfo;
+    epubIdIndex = idIndex;
+    epubChapterStarts = chapterStarts;
     var startIndex = typeof payload.startIndex === 'number' ? payload.startIndex : 0;
     epub = {
       title: payload.title || '',
       paragraphs: paragraphs,
+      chapterTitles: chapterTitles,
       index: Math.max(0, Math.min(startIndex, paragraphs.length - 1)),
       active: true
     };
@@ -1295,11 +2077,19 @@
     }
   };
 
+  window.__vrEpubGoToChapter = function (chapter, fragment) {
+    if (newEnv) newEnv.goToChapter(chapter, fragment || '');
+  };
+
   window.__vrEpubStop = function () {
     if (newEnv) newEnv.exitEpub();
     epub = null;
     epubPendingStart = null;
     epubImages = {};
+    epubDirection = null;
+    epubIdInfo = {};
+    epubIdIndex = {};
+    epubChapterStarts = [];
     epubNotify('close');
   };
 

@@ -188,6 +188,22 @@ html.vr-active #qa {
   white-space: nowrap;
 }
 
+/* 傍点：ルビと同じ仕組みで、対象グリフのそばに点を重ねる層 */
+.vr-emphasis-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.vr-emphasis-dot {
+  position: absolute;
+  border-radius: 50%;
+  background: currentColor;
+  transform: translate(-50%, -50%);
+}
+
 /* EPUB モード：常駐UIは置かない。段落位置は、段落が切り替わった
    時だけ画面下部に薄く表示して自動で消す（JS が .vr-show を付け外し
    する）。表示領域は組版ビュー全体を使う。 */
@@ -209,6 +225,38 @@ html.vr-active #qa {
   z-index: 5;
 }
 .vr-epub-indicator.vr-show {
+  opacity: 1;
+}
+/* 位置チップに章名を併記するため、長い章名は幅で切る */
+.vr-epub-indicator {
+  max-width: 86vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* EPUB の脚注ポップアップ：注の内容を画面下部に一時表示する
+   （常駐UIなし。タップ・段落移動・時間経過で消える） */
+.vr-epub-note {
+  position: fixed;
+  left: 50%;
+  bottom: 12%;
+  transform: translateX(-50%);
+  max-width: 86vw;
+  max-height: 40vh;
+  overflow: auto;
+  background: rgba(0, 0, 0, 0.85);
+  color: #fff;
+  font-size: 14px;
+  line-height: 1.6;
+  padding: 12px 16px;
+  border-radius: 10px;
+  white-space: pre-wrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 250ms ease;
+  z-index: 6;
+}
+.vr-epub-note.vr-show {
   opacity: 1;
 }
 
