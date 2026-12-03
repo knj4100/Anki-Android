@@ -22,7 +22,7 @@ env:
 jobs:
   build:
     name: Assemble full debug APK
-    timeout-minutes: 90
+    timeout-minutes: 120
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -37,8 +37,15 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Maven Central の 429（レート制限）など一時的な取得失敗に備え、
+      # 上流の compare_apk_size.yml と同様にリトライ付きで実行する
       - name: Assemble debug APK
-        run: ./gradlew :AnkiDroid:assembleFullDebug --stacktrace --daemon
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 35
+          retry_wait_seconds: 60
+          max_attempts: 3
+          command: ./gradlew :AnkiDroid:assembleFullDebug --stacktrace --daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
