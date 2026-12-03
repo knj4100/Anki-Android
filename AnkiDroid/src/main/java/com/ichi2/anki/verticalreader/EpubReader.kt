@@ -21,7 +21,9 @@ import java.util.zip.ZipInputStream
  * 画像は manifest の画像メディアタイプのものを data URI 化して一緒に渡し、スクリプト側が
  * 章ファイルのパスを起点に参照を解決して本文中の位置へ配置する。
  *
- * - 対象は DRM なしの EPUB のみ（encryption.xml があれば開かない）
+ * - 本文が暗号化された EPUB は開かない。ただし encryption.xml が
+ *   あっても、暗号化対象がフォントのみ（フォント難読化）の本は本文が
+ *   平文なので開ける（中身を精査して判定する）
  * - 読書位置は書籍 ID（ファイル内容のハッシュ）ごとに
  *   デフォルト SharedPreferences へ保存する。Anki のコレクションや
  *   スケジューラには一切触れない。
@@ -69,12 +71,65 @@ object EpubReader {
 
     private const val KEY_POSITION_PREFIX = "epubReaderPosition:"
     private const val KEY_PARAGRAPH_COUNT_PREFIX = "epubReaderParagraphCount:"
+    private const val KEY_DIRECTION_PREFIX = "epubReaderDirection:"
     private const val MAX_EPUB_BYTES = 300L * 1024 * 1024
 
     /** 1枚の画像の上限。これを超える画像は取り込まない（その画像だけ欠落する）。 */
     private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "svg")
+
+    private val FONT_EXTENSIONS = setOf("ttf", "otf", "woff", "woff2")
+
+    /**
+     * META-INF/encryption.xml を精査する。暗号化対象がフォントのみの本
+     * （日本語の商業 EPUB に多いフォント難読化だけの本）は本文が平文
+     * なのでそのまま開く。本文などフォント以外のリソースが暗号化対象
+     * に含まれていたら [DrmException] を投げる。当リーダーは同梱
+     * フォントで組版するため、難読化された埋め込みフォント自体は
+     * 使わず無視してよい。暗号化対象の URI は OPF のあるディレクトリ
+     * 基準とルート基準の両方で解決を試す。
+     */
+    private fun checkEncryption(
+        encryptionXml: String,
+        manifest: Map<String, Pair<String, String>>,
+        opfDir: String,
+    ) {
+        val uris =
+            Regex("""<CipherReference\b[^>]*>""")
+                .findAll(encryptionXml)
+                .mapNotNull { attr(it.value, "URI") }
+                .toList()
+        if (uris.isEmpty()) return
+        val mediaTypeByPath = mutableMapOf<String, String>()
+        manifest.values.forEach { (href, mediaType) ->
+            mediaTypeByPath[resolvePath(opfDir, percentDecode(href.substringBefore('#')))] = mediaType
+        }
+        val allFonts =
+            uris.all { uri ->
+                val decoded = percentDecode(uri.substringBefore('#')).replace('\\', '/')
+                listOf(resolvePath(opfDir, decoded), resolvePath("", decoded))
+                    .any { path -> isFontResource(path, mediaTypeByPath[path]) }
+            }
+        if (!allFonts) throw DrmException()
+    }
+
+    /** そのパス／メディアタイプのリソースがフォントかどうか。 */
+    private fun isFontResource(
+        path: String,
+        mediaType: String?,
+    ): Boolean {
+        if (mediaType != null &&
+            (mediaType.startsWith("font/") ||
+                mediaType.startsWith("application/font") ||
+                mediaType == "application/x-font-ttf" ||
+                mediaType == "application/x-font-otf" ||
+                mediaType == "application/vnd.ms-opentype")
+        ) {
+            return true
+        }
+        return path.substringAfterLast('.', "").lowercase() in FONT_EXTENSIONS
+    }
 
     fun savedPosition(
         context: Context,
@@ -115,6 +170,32 @@ object EpubReader {
         }
     }
 
+    /**
+     * その本についてユーザーが選んだ向き（"vertical" / "horizontal"）。
+     * 本自体の向き指定とは別の設定として保持し、無ければ null。
+     */
+    fun savedDirection(
+        context: Context,
+        bookId: String,
+    ): String? =
+        context.sharedPrefs().getString(KEY_DIRECTION_PREFIX + bookId, null)
+            ?.takeIf { it == "vertical" || it == "horizontal" }
+
+    /** その本の向きのユーザー選択を保存する（null で選択を消す）。 */
+    fun saveDirection(
+        context: Context,
+        bookId: String,
+        direction: String?,
+    ) {
+        context.sharedPrefs().edit {
+            if (direction == "vertical" || direction == "horizontal") {
+                putString(KEY_DIRECTION_PREFIX + bookId, direction)
+            } else {
+                remove(KEY_DIRECTION_PREFIX + bookId)
+            }
+        }
+    }
+
     /** 書籍に紐づく保存データ（読書位置・段落総数）を消す。ライブラリからの削除時に使う。 */
     fun removeBookData(
         context: Context,
@@ -123,6 +204,7 @@ object EpubReader {
         context.sharedPrefs().edit {
             remove(KEY_POSITION_PREFIX + bookId)
             remove(KEY_PARAGRAPH_COUNT_PREFIX + bookId)
+            remove(KEY_DIRECTION_PREFIX + bookId)
         }
     }
 
@@ -166,14 +248,16 @@ object EpubReader {
                 .take(24)
 
         val entries = readTextEntries(bytes)
-        if (entries.containsKey("META-INF/encryption.xml")) throw DrmException()
 
         val container =
             entries["META-INF/container.xml"]
                 ?: throw ParseException("META-INF/container.xml not found")
-        val opfPath =
+        val rawOpfPath =
             attr(Regex("""<rootfile\b[^>]*>""").find(container)?.value ?: "", "full-path")
                 ?: throw ParseException("rootfile not found in container.xml")
+        // href 側の解決と対称にする：full-path にも percentDecode と
+        // パスの正規化（区切り・"." / ".." の畳み込み）を適用する
+        val opfPath = resolvePath("", percentDecode(rawOpfPath.replace('\\', '/')))
         val opf = entries[opfPath] ?: throw ParseException("OPF not found: $opfPath")
         val opfDir = opfPath.substringBeforeLast('/', "")
 
@@ -196,6 +280,12 @@ object EpubReader {
             val mediaType = attr(tag, "media-type") ?: ""
             manifest[id] = href to mediaType
             manifestProperties[id] = attr(tag, "properties") ?: ""
+        }
+
+        // 暗号化の精査：encryption.xml があっても、暗号化対象が
+        // フォントのみなら本文は平文なので開ける（本文が対象なら DRM）
+        entries["META-INF/encryption.xml"]?.let { encryptionXml ->
+            checkEncryption(encryptionXml, manifest, opfDir)
         }
 
         val creator =
@@ -223,7 +313,8 @@ object EpubReader {
             if (attr(tag, "linear") == "no") return@forEach
             val idref = attr(tag, "idref") ?: return@forEach
             val (href, mediaType) = manifest[idref] ?: return@forEach
-            if (mediaType != "application/xhtml+xml") return@forEach
+            // 宣言の緩い本（text/html）も章として受理する
+            if (mediaType != "application/xhtml+xml" && mediaType != "text/html") return@forEach
             val path = resolvePath(opfDir, percentDecode(href.substringBefore('#')))
             val chapter = entries[path] ?: return@forEach
             chapters.add(chapter)
@@ -376,7 +467,7 @@ object EpubReader {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
-                val name = entry.name.removePrefix("./")
+                val name = entry.name.replace('\\', '/').removePrefix("./")
                 val isText =
                     name == "META-INF/container.xml" ||
                         name == "META-INF/encryption.xml" ||
@@ -405,7 +496,7 @@ object EpubReader {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
-                val name = entry.name.removePrefix("./")
+                val name = entry.name.replace('\\', '/').removePrefix("./")
                 val extension = name.substringAfterLast('.', "").lowercase()
                 if (!entry.isDirectory && extension in IMAGE_EXTENSIONS) {
                     val data = zip.readBytes()
@@ -440,11 +531,13 @@ object EpubReader {
         baseDir: String,
         href: String,
     ): String {
+        // Windows 系ツールで作られた本のバックスラッシュ区切りも受ける
+        val cleanHref = href.replace('\\', '/')
         val joined =
             when {
-                href.startsWith("/") -> href.removePrefix("/")
-                baseDir.isEmpty() -> href
-                else -> "$baseDir/$href"
+                cleanHref.startsWith("/") -> cleanHref.removePrefix("/")
+                baseDir.isEmpty() -> cleanHref
+                else -> "$baseDir/$cleanHref"
             }
         val parts = mutableListOf<String>()
         joined.split('/').forEach { part ->

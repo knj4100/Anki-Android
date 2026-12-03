@@ -48,6 +48,12 @@ object EpubLibrary {
         bookId: String,
     ): File = File(booksDir(context), "$bookId.epub")
 
+    /** ライブラリに登録済みの表示名（無ければ null）。読み込み中表示用。 */
+    fun titleFor(
+        context: Context,
+        bookId: String,
+    ): String? = context.sharedPrefs().getString(KEY_TITLE_PREFIX + bookId, null)
+
     /** 表紙画像の保存先（インポート時に EPUB から取り出して置く）。 */
     fun coverFileFor(
         context: Context,
