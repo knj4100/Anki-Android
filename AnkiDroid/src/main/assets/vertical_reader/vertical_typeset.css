@@ -1,42 +1,47 @@
-/* 縦書き組版（カード表示エリア内）用のスタイル。
-   色はカード側のテーマ（通常／ナイトモード）に追随させるため背景・文字色は指定しない。 */
+/* 組版表示（カード表示エリア内）用スタイル。
+   色はカード側のテーマ（通常／ナイトモード）に追随させるため背景・文字色は指定しない。
+   余白・フォント・文字サイズ等の可変値は JS が CSS 変数（--vr-*）に設定する。 */
 @font-face {
   font-family: "Zen Kaku Gothic New";
   src: url("file:///android_asset/vertical_reader/ZenKakuGothicNew.ttf") format("truetype");
   font-weight: 400;
 }
-/* 上下余白 32px / 左右余白 24px（既定の組版設定） */
+@font-face {
+  font-family: "Noto Sans JP";
+  src: url("file:///android_asset/vertical_reader/NotoSansJP.ttf") format("truetype");
+  font-weight: 400;
+}
+@font-face {
+  font-family: "Shippori Mincho";
+  src: url("file:///android_asset/vertical_reader/ShipporiMincho.ttf") format("truetype");
+  font-weight: 400;
+}
+
 #vr-back {
   height: 100vh;
-  padding: 32px 24px;
+  padding: var(--vr-pad-y, 32px) var(--vr-pad-x, 24px);
   box-sizing: border-box;
-  font-family: "Zen Kaku Gothic New", "Noto Sans JP", "Shippori Mincho", sans-serif;
+  font-family: var(--vr-font-family, "Zen Kaku Gothic New", "Noto Sans JP", "Shippori Mincho", sans-serif);
 }
 #vr-flow {
   height: 100%;
-  overflow-x: auto;
+  box-sizing: border-box;
 }
-#vr-flow.vertical {
-  direction: rtl;
-}
-#vr-flow.vertical #vr-content {
-  display: flex;
-  justify-content: flex-end;
-  width: max-content;
-  min-width: 100%;
-  direction: ltr;
+.vr-wrap {
   height: 100%;
 }
-#vr-fallback {
-  font-size: 18px;
-  line-height: 2.0;
-  letter-spacing: 0.5px;
+.vr-block {
+  position: relative;
+}
+.vr-fallback {
+  font-size: var(--vr-font-size, 18px);
+  line-height: var(--vr-line-height, 2);
+  letter-spacing: var(--vr-letter-spacing, 0.5px);
   line-break: strict;
   white-space: pre-wrap;
 }
-#vr-flow.vertical #vr-fallback:not(.vr-visually-hidden) {
-  writing-mode: vertical-rl;
-  height: 100%;
+.vr-stone svg {
+  display: block;
 }
 .vr-visually-hidden {
   position: absolute;
@@ -47,6 +52,76 @@
   white-space: nowrap;
   user-select: none;
 }
-#vr-stone svg {
+
+/* 縦書き：ブロックは右から左へ並ぶ（DOM順＝表→区切り線→裏）。
+   従来レビュアー（html が rtl）では flex-direction: row、
+   新レビュアー（ラップは ltr）では row-reverse で同じ見た目にする。 */
+#vr-flow.vr-vertical .vr-wrap {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+}
+.vr-env-classic #vr-flow.vr-vertical .vr-wrap {
+  direction: rtl;
+  flex-direction: row;
+}
+.vr-env-new #vr-flow.vr-vertical .vr-wrap {
+  direction: ltr;
+  flex-direction: row-reverse;
+}
+#vr-flow.vr-vertical .vr-block {
+  height: 100%;
+  flex: 0 0 auto;
+}
+#vr-flow.vr-vertical .vr-fallback {
+  writing-mode: vertical-rl;
+  height: 100%;
+}
+#vr-flow.vr-vertical .vr-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  align-self: stretch;
+  margin: 0 6px;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+/* 横書き：ブロックは上から下へ並ぶ */
+#vr-flow.vr-horizontal .vr-wrap {
   display: block;
+  height: auto;
+}
+#vr-flow.vr-horizontal .vr-block {
+  width: 100%;
+}
+#vr-flow.vr-horizontal .vr-divider {
+  height: 1px;
+  margin: 10px 0;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+/* 環境差：従来レビュアーはページ（WebView）自体をスクロールさせ、
+   新レビュアーは組版コンテナの内側をスクロールさせる。 */
+.vr-env-classic.vr-mode-vertical {
+  width: max-content;
+  min-width: 100%;
+}
+.vr-env-classic.vr-mode-horizontal {
+  height: auto;
+}
+.vr-env-classic #vr-flow {
+  overflow: visible;
+}
+.vr-env-new #vr-flow.vr-vertical {
+  overflow-x: auto;
+  direction: rtl;
+}
+.vr-env-new #vr-flow.vr-horizontal {
+  overflow-y: auto;
+}
+
+/* 新レビュアー：組版中は元のカード内容を隠す（DOM は残す） */
+#qa.vr-on > :not(#vr-back) {
+  display: none !important;
 }

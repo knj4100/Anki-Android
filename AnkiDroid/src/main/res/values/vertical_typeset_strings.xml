@@ -1,6 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
-    <!-- 縦書き組版（フォーク独自機能）の表示名。レビュー画面のメニューのトグルに使う -->
-    <string name="vertical_typeset_title">縦書き表示</string>
+    <!-- 組版表示（フォーク独自機能）の文字列。本体の文字列は Crowdin 管理のため、
+         フォーク独自機能のものはこのファイルに分離する -->
+    <string name="vertical_typeset_title">組版表示</string>
+    <string name="vertical_typeset_mode_vertical">縦書き（エンジン組版）</string>
+    <string name="vertical_typeset_mode_horizontal">横書き（エンジン組版）</string>
+    <string name="vertical_typeset_mode_off">OFF（通常表示）</string>
+
+    <!-- 設定画面（外観）の組版表示セクション -->
+    <string name="vertical_typeset_pref_category">組版表示（縦書き・横書き）</string>
+    <string name="vertical_typeset_pref_mode">表示モード</string>
+    <string name="vertical_typeset_pref_font">フォント</string>
+    <string name="vertical_typeset_pref_font_size">文字サイズ（px）</string>
+    <string name="vertical_typeset_pref_letter_spacing">文字間（px）</string>
+    <string name="vertical_typeset_pref_line_height">行間（倍率）</string>
+    <string name="vertical_typeset_pref_padding_y">余白・上下（px）</string>
+    <string name="vertical_typeset_pref_padding_x">余白・左右（px）</string>
+
+    <string-array name="vertical_typeset_mode_entries">
+        <item>@string/vertical_typeset_mode_vertical</item>
+        <item>@string/vertical_typeset_mode_horizontal</item>
+        <item>@string/vertical_typeset_mode_off</item>
+    </string-array>
+    <string-array name="vertical_typeset_mode_values">
+        <item>vertical</item>
+        <item>horizontal</item>
+        <item>off</item>
+    </string-array>
+    <string-array name="vertical_typeset_font_entries">
+        <item>Zen Kaku Gothic New</item>
+        <item>Noto Sans JP</item>
+        <item>しっぽり明朝</item>
+    </string-array>
+    <string-array name="vertical_typeset_font_values">
+        <item>zenkaku</item>
+        <item>noto</item>
+        <item>shippori</item>
+    </string-array>
 </resources>
