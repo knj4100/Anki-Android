@@ -107,7 +107,10 @@ for i in $(seq 1 40); do
     sleep 3
     continue
   fi
-  if ui_has "Show Answer" || ui_has "解答を表示"; then
+  # レビュー画面の判定：ボタン表記は "Show answer"（小文字 a）。
+  # 試行4では "Show Answer" で探して一致せず、到達済みなのに迷走した。
+  if ui_has "Show answer" || ui_has "Show Answer" || ui_has "解答を表示" \
+    || grep -q "flashcard_layout_flip" "$DBG/ui.xml" 2>/dev/null; then
     log "Reviewer (question side) reached at step $i"
     REACHED="front"
     break
@@ -147,7 +150,7 @@ if [ "$REACHED" = "front" ]; then
   adb exec-out screencap -p > "$OUT/reviewer_front.png"
   log "Saved $OUT/reviewer_front.png"
   dump_ui
-  if tap_match "Show Answer" "解答を表示"; then
+  if tap_match "Show answer" "Show Answer" "解答を表示"; then
     sleep 3
     adb exec-out screencap -p > "$OUT/reviewer_back.png"
     log "Saved $OUT/reviewer_back.png"
