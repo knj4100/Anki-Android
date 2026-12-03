@@ -445,7 +445,10 @@
   }
 
   // ---- EPUB：章（XHTML）から段落を取り出す -------------------------------
-  var EPUB_BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, figure';
+  // 段落候補の構造セレクタ。ul/ol を含めることで、リストは項目（li）
+  // ごとではなくリスト全体が1つの表示単位になる（li は親の ul/ol に
+  // 内包されるため候補から外れ、リストの走査でまとめて拾われる）。
+  var EPUB_BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, pre, figure, ul, ol';
   var EPUB_SKIP_TAGS = {
     TABLE: 1, SCRIPT: 1, STYLE: 1, HR: 1, VIDEO: 1, AUDIO: 1
   };
@@ -556,6 +559,9 @@
     var items = [];
     var runs = [];
     var cur = null;
+    // リスト項目の区切り用：2つ目以降の li の前に改行を入れる
+    // （リスト全体を1つの表示単位にまとめ、項目は改行で区切る）
+    var listItemSeen = false;
     function sameCtx(a, b) {
       return a.scale === b.scale && a.bold === b.bold &&
         a.emph === b.emph && a.link === b.link;
@@ -613,6 +619,10 @@
     }
     function walk(node, ctx) {
       if (node.nodeType === 3) {
+        // リスト直下の空白だけのテキスト（項目間の改行・インデント）は
+        // 項目区切りの改行と重なって段落分割を起こすため読み飛ばす
+        var parentTag = node.parentNode && (node.parentNode.tagName || '').toUpperCase();
+        if ((parentTag === 'UL' || parentTag === 'OL') && !/\S/.test(node.textContent)) return;
         pushRun('text', node.textContent, ctx);
         return;
       }
@@ -620,6 +630,13 @@
       var tag = (node.tagName || '').toUpperCase();
       if (tag === 'BR') {
         pushRun('html', '<br>', ctx);
+      } else if (tag === 'LI') {
+        // リスト項目：2つ目以降は前に改行を入れ、項目ごとに
+        // 行（縦書きでは列）が変わるようにする。入れ子のリストの
+        // 項目も文書順のまま同じ規則で区切る。
+        if (listItemSeen) pushRun('html', '<br>', ctx);
+        listItemSeen = true;
+        walkChildren(node, elementCtx(node, ctx.link));
       } else if (tag === 'IMG') {
         emitImage(epubImgSrc(node));
       } else if (tag === 'SVG') {
@@ -658,6 +675,34 @@
     // ブロック要素に内包されるものは外側の要素で拾う
     if (el.parentElement && el.parentElement.closest(EPUB_BLOCK_SELECTOR)) return false;
     return true;
+  }
+
+  // フォールバック抽出：ブロック候補に1つも当たらない章（section や
+  // body 直下にテキストだけがある本など）でも、本文テキストを段落に
+  // 分けて拾う。表・スクリプト・スタイルは対象外（従来の候補規則と
+  // 同じ）。リンク先の idIndex は作らない（その章へのリンクは章先頭
+  // へ跳ぶ扱いになる）。
+  function fallbackChapterItems(doc) {
+    try {
+      var clone = doc.body.cloneNode(true);
+      clone.querySelectorAll('script, style, table').forEach(function (el) {
+        el.remove();
+      });
+      var blocks = clone.querySelectorAll(BLOCK_TAGS);
+      for (var i = 0; i < blocks.length; i++) {
+        blocks[i].insertBefore(doc.createTextNode('\n'), blocks[i].firstChild);
+        blocks[i].appendChild(doc.createTextNode('\n'));
+      }
+      var text = (clone.textContent || '').replace(/\u00A0/g, ' ');
+      var items = [];
+      text.split(/\n{2,}/).forEach(function (part) {
+        var t = part.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').trim();
+        if (t) items.push({ html: escapeChapterText(t) });
+      });
+      return items;
+    } catch (e) {
+      return [];
+    }
   }
 
   // 章を段落へ分解する。戻り値は { items, firstHeading, idInfo, idIndex }。
@@ -746,6 +791,11 @@
         recordIds(el, items.length);
       }
     });
+    if (!items.length) {
+      // 候補に当たらない章はテキストから拾う（それでも0件なら
+      // 呼び出し側で error/empty になる）
+      items = fallbackChapterItems(doc);
+    }
     return { items: items, firstHeading: firstHeading, idInfo: idInfo, idIndex: idIndex };
   }
 
@@ -1970,8 +2020,17 @@
 
   // 本の向き指定を、章の html/body の inline style と CSS の
   // writing-mode から推定する（spine の page-progression-direction が
-  // Kotlin から渡された場合はそちらが優先される）。
+  // Kotlin から渡された場合はそちらが優先される）。推定に失敗しても
+  // 本は開けるようにする（例外は握りつぶして null を返す）。
   function detectBookDirection() {
+    try {
+      return detectBookDirectionImpl();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function detectBookDirectionImpl() {
     for (var i = 0; i < epubPendingChapters.length && i < 3; i++) {
       var doc = new DOMParser().parseFromString(epubPendingChapters[i].html, 'text/html');
       if (!doc || !doc.documentElement) continue;
@@ -1996,6 +2055,16 @@
   }
 
   window.__vrEpubStart = function (payload) {
+    // 開始処理全体を例外から隔離する：失敗したら無言で固まらず、
+    // error 通知で理由を Kotlin 側（ユーザー表示）へ伝える。
+    try {
+      epubStartImpl(payload);
+    } catch (e) {
+      epubNotify('error/unsupported');
+    }
+  };
+
+  function epubStartImpl(payload) {
     if (!payload) return;
     if (document.getElementById('content')) {
       // 従来レビュアーでは開かない（入口は新レビュアーのみ）
@@ -2016,7 +2085,13 @@
     var idIndex = {};
     epubPendingChapters.forEach(function (chapter, ci) {
       chapterStarts.push(paragraphs.length);
-      var result = extractParagraphsFromChapter(chapter, ci, chapterIndexByPath);
+      var result;
+      try {
+        result = extractParagraphsFromChapter(chapter, ci, chapterIndexByPath);
+      } catch (e) {
+        // 1章の抽出例外で本全体を落とさない（その章だけ読み飛ばす）
+        result = { items: [], firstHeading: null, idInfo: {}, idIndex: {} };
+      }
       var tocTitle = null;
       for (var ti = 0; ti < toc.length; ti++) {
         if (toc[ti] && toc[ti].chapter === ci && toc[ti].title) {
@@ -2075,10 +2150,19 @@
       // エンジン読み込み完了後に開始する
       epubPendingStart = true;
     }
-  };
+  }
 
   window.__vrEpubGoToChapter = function (chapter, fragment) {
     if (newEnv) newEnv.goToChapter(chapter, fragment || '');
+  };
+
+  // 読書中の向き切り替え（Kotlin 側の組版設定ダイアログから呼ばれる）。
+  // その本のユーザー選択として保持し、本の指定より優先する。
+  // 保存（本ごとの設定として次回も効かせる）は Kotlin 側が行う。
+  window.__vrEpubSetDirection = function (dir) {
+    if (dir !== 'vertical' && dir !== 'horizontal') return;
+    epubUserDirection = dir;
+    if (newEnv) newEnv.reapply();
   };
 
   window.__vrEpubStop = function () {
@@ -2087,6 +2171,7 @@
     epubPendingStart = null;
     epubImages = {};
     epubDirection = null;
+    epubUserDirection = null;
     epubIdInfo = {};
     epubIdIndex = {};
     epubChapterStarts = [];
