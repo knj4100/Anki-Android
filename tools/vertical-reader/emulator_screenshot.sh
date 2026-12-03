@@ -83,6 +83,11 @@ fi
 log "App is in foreground"
 
 # --- 段階を踏んでレビュー画面へ（イントロ→デッキ一覧→レビュー） ---
+# 注意：古い WebView 警告ダイアログ（"The system WebView is outdated..."）は
+# ボタンが "Learn More"（ブラウザを開く）しかないため、タップでは閉じない。
+# BACK キーで閉じる。workflow 側も API 35 イメージ（WebView が新しい）に
+# 切り替えており、そもそも出ないのが本筋。こちらは保険。
+STUCK=0
 REACHED=""
 for i in $(seq 1 40); do
   dump_ui
@@ -92,14 +97,30 @@ for i in $(seq 1 40); do
     REACHED="front"
     break
   fi
+  if ui_has "WebView is outdated"; then
+    log "Dismissing outdated-WebView dialog with BACK"
+    adb shell input keyevent 4
+    sleep 2
+    continue
+  fi
   if ui_has "Vertical Sample"; then
     tap_match "Vertical Sample"
     continue
   fi
-  tap_match "Get started" "Study" "Import" "インポート" \
+  if tap_match "Get started" "Study" "Import" "インポート" \
     "Grant permission" "Continue" "OK" "Allow" "許可" \
     "Don't allow" "許可しない" "Deny" "No thanks" "Not now" "Later" \
-    "Skip" "Dismiss" "Close" "続ける" "あとで" "スキップ" || sleep 2
+    "Skip" "Dismiss" "Close" "続ける" "あとで" "スキップ"; then
+    STUCK=0
+  else
+    STUCK=$((STUCK + 1))
+    if [ "$STUCK" -ge 3 ]; then
+      log "No tappable candidate for $STUCK steps; sending BACK once"
+      adb shell input keyevent 4
+      STUCK=0
+    fi
+    sleep 2
+  fi
 done
 
 if [ "$REACHED" = "front" ]; then
