@@ -18,7 +18,7 @@ import java.util.zip.ZipInputStream
  * ZIP を展開し、META-INF/container.xml → OPF を辿って spine 順の
  * 章（XHTML 文字列）を返す。段落の抽出は WebView 側のスクリプト
  * （vertical_typeset.js）が行うため、ここでは文書の取り出しまでを担う。
- * 画像は manifest の image/* を data URI 化して一緒に渡し、スクリプト側が
+ * 画像は manifest の画像メディアタイプのものを data URI 化して一緒に渡し、スクリプト側が
  * 章ファイルのパスを起点に参照を解決して本文中の位置へ配置する。
  *
  * - 対象は DRM なしの EPUB のみ（encryption.xml があれば開かない）
