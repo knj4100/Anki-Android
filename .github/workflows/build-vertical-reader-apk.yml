@@ -1,0 +1,48 @@
+name: Build Vertical Reader APK (fork)
+
+# フォーク独自のビルド用 workflow。
+# 縦書きリーダー入り debug APK（full flavor）をビルドして artifact にする。
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/vertical-reader
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_TOOL_OPTIONS: -Dkotlin.daemon.options=autoshutdownIdleSeconds=10
+
+jobs:
+  build:
+    name: Assemble full debug APK
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: "jetbrains"
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Assemble debug APK
+        run: ./gradlew :AnkiDroid:assembleFullDebug --stacktrace --daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ankidroid-vertical-reader-debug-apk
+          path: AnkiDroid/build/outputs/apk/full/debug/*.apk
+          if-no-files-found: error
