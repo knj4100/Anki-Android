@@ -157,14 +157,26 @@
   // 本ごとの向き指定（'vertical' | 'horizontal' | null）。EPUB 表示中は
   // 全体設定より優先される（本の指定が無ければ全体設定に従う）。
   var epubDirection = null;
+  // ユーザーがその本について選んだ向き（'vertical' | 'horizontal' | null）。
+  // 本の指定より優先される、本ごとの設定（保存は Kotlin 側）。
+  // 本の指定とユーザーの選択は別の設定として分けて保持する。
+  var epubUserDirection = null;
+  // EPUB 内リンクの色：彩度を抑えたスティールブルー。Muse の UI の
+  // 落ち着いたトーンを参考に選び、ライト／ダーク両背景で視認できる
+  // 中明度にしてある（組版表示の spans とフォールバック表示で共用）。
+  var EPUB_LINK_COLOR = '#5B84AE';
   // リンク先要素の情報と段落位置（キー: "章インデックス#フラグメント"）
   var epubIdInfo = {};
   var epubIdIndex = {};
   var epubChapterStarts = [];
 
-  // 現在有効な組版の向き。EPUB 表示中で本の指定があればそちらを優先する。
+  // 現在有効な組版の向き。EPUB 表示中は「ユーザーの選択（その本の
+  // 設定）＞本の指定＞全体設定」の順に優先する。
   function isVertical() {
-    if (epub && epub.active && epubDirection) return epubDirection === 'vertical';
+    if (epub && epub.active) {
+      if (epubUserDirection) return epubUserDirection === 'vertical';
+      if (epubDirection) return epubDirection === 'vertical';
+    }
     return VERTICAL;
   }
 
@@ -994,6 +1006,26 @@
       });
   }
 
+  // フォールバック表示用：リンク範囲を色付け span（.vr-link）で包んだ
+  // HTML を作る。範囲は書記素位置なので、書記素単位に走査して組み立てる。
+  function fallbackHtmlWithLinks(text, links) {
+    var segs = graphemeSegments(text);
+    var linkAt = {};
+    links.forEach(function (r) {
+      for (var i = r.start; i < r.end && i < segs.length; i++) linkAt[i] = true;
+    });
+    var out = '';
+    var open = false;
+    segs.forEach(function (g, i) {
+      var inLink = !!linkAt[i];
+      if (inLink && !open) { out += '<span class="vr-link">'; open = true; }
+      if (!inLink && open) { out += '</span>'; open = false; }
+      out += escapeChapterText(g);
+    });
+    if (open) out += '</span>';
+    return out;
+  }
+
   // 1段落分の DOM（フォールバック表示＋エンジン描画先）
   // extra（EPUB のみ）: { scale, bold, rubies, emphases, links }
   function buildBlock(text, extra) {
@@ -1001,7 +1033,12 @@
     blockEl.className = 'vr-block';
     var fallback = document.createElement('div');
     fallback.className = 'vr-fallback';
-    fallback.textContent = text;
+    if (extra && extra.links && extra.links.length) {
+      // リンク範囲はフォールバック表示でも色で分かるようにする
+      fallback.innerHTML = fallbackHtmlWithLinks(text, extra.links);
+    } else {
+      fallback.textContent = text;
+    }
     var stone = document.createElement('div');
     stone.className = 'vr-stone';
     stone.setAttribute('aria-hidden', 'true');
@@ -1291,6 +1328,23 @@
             dividesByWords: !!CONFIG.dividesByWords,
             allowsTateChuYoko: true
           };
+          if (block.links && block.links.length) {
+            // リンク範囲は色を変えて組版する。エンジンの spans は
+            // UTF-16 コード単位の範囲で受けるため、書記素位置から
+            // 変換する（実エンジンで検証済み）。
+            var segs = graphemeSegments(block.text);
+            var offsets = [0];
+            for (var si = 0; si < segs.length; si++) {
+              offsets.push(offsets[si] + segs[si].length);
+            }
+            options.spans = block.links.map(function (r) {
+              return {
+                start: offsets[Math.min(r.start, segs.length)],
+                end: offsets[Math.min(r.end, segs.length)],
+                color: EPUB_LINK_COLOR
+              };
+            });
+          }
           try {
             if (block.handle) {
               block.handle.update(options);
@@ -2074,6 +2128,8 @@
     var toc = epubPendingToc || [];
     epubPendingToc = null;
     epubDirection = payload.direction || detectBookDirection();
+    // その本についてユーザーが以前に選んだ向き（あれば本の指定より優先）
+    epubUserDirection = payload.userDirection || null;
     var chapterIndexByPath = {};
     epubPendingChapters.forEach(function (ch, i) {
       if (ch.base) chapterIndexByPath[ch.base] = i;
