@@ -40,6 +40,7 @@ object EpubReader {
     ) : Exception(message)
 
     private const val KEY_POSITION_PREFIX = "epubReaderPosition:"
+    private const val KEY_PARAGRAPH_COUNT_PREFIX = "epubReaderParagraphCount:"
     private const val MAX_EPUB_BYTES = 300L * 1024 * 1024
 
     fun savedPosition(
@@ -54,6 +55,41 @@ object EpubReader {
     ) {
         context.sharedPrefs().edit {
             putInt(KEY_POSITION_PREFIX + bookId, index.coerceAtLeast(0))
+        }
+    }
+
+    /** 段落総数（スクリプト側が抽出完了時に通知したもの。未通知なら null）。 */
+    fun paragraphCount(
+        context: Context,
+        bookId: String,
+    ): Int? =
+        context.sharedPrefs().let { prefs ->
+            if (prefs.contains(KEY_PARAGRAPH_COUNT_PREFIX + bookId)) {
+                prefs.getInt(KEY_PARAGRAPH_COUNT_PREFIX + bookId, 0).takeIf { it > 0 }
+            } else {
+                null
+            }
+        }
+
+    fun saveParagraphCount(
+        context: Context,
+        bookId: String,
+        count: Int,
+    ) {
+        if (count <= 0) return
+        context.sharedPrefs().edit {
+            putInt(KEY_PARAGRAPH_COUNT_PREFIX + bookId, count)
+        }
+    }
+
+    /** 書籍に紐づく保存データ（読書位置・段落総数）を消す。ライブラリからの削除時に使う。 */
+    fun removeBookData(
+        context: Context,
+        bookId: String,
+    ) {
+        context.sharedPrefs().edit {
+            remove(KEY_POSITION_PREFIX + bookId)
+            remove(KEY_PARAGRAPH_COUNT_PREFIX + bookId)
         }
     }
 
@@ -80,6 +116,14 @@ object EpubReader {
                 out.toByteArray()
             } ?: throw ParseException("cannot open EPUB")
 
+        return parse(bytes)
+    }
+
+    /**
+     * EPUB のバイト列を解釈し、spine 順の章を返す。
+     * ブロッキングする処理なのでバックグラウンドで呼ぶこと。
+     */
+    fun parse(bytes: ByteArray): Book {
         // 書籍 ID は内容ハッシュ（同じファイルなら URI が変わっても同じ本として扱う）
         val bookId =
             MessageDigest
