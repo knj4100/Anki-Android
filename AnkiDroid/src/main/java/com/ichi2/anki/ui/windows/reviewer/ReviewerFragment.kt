@@ -129,6 +129,15 @@ class ReviewerFragment :
     // フォーク独自機能：EPUB 読書（この画面の中で開く。復習とは切り離す）
     private var epubBook: EpubReader.Book? = null
 
+    /**
+     * 表示中の EPUB がトップ画面（デッキリスト）から開かれたかどうか。
+     * デッキリストから開いた場合、この画面の背後では「前回学習したデッキ」の
+     * 学習セッションが始まっており、EPUB を閉じてカード表示へ戻すとその
+     * デッキへ移動してしまう。デッキリスト由来のときは、閉じる操作で
+     * この画面ごと終了してデッキリストへ戻る。
+     */
+    private var epubFromDeckList = false
+
     /** トップ画面（デッキリスト）から渡された、開くべきライブラリ本の ID。ページ読み込み完了後に消費する。 */
     private var pendingEpubBookId: String? = null
 
@@ -201,9 +210,10 @@ class ReviewerFragment :
         }
 
         binding.backButton.setOnClickListener {
-            // EPUB 表示中は、画面を閉じずに EPUB を閉じる
+            // EPUB 表示中は EPUB を閉じる（デッキリストから開いた場合は
+            // closeEpub が画面ごと閉じて一覧へ戻す）
             if (epubBook != null) {
-                exitEpub()
+                closeEpub()
             } else {
                 requireActivity().finish()
             }
@@ -215,7 +225,7 @@ class ReviewerFragment :
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (epubBook != null) {
-                        exitEpub()
+                        closeEpub()
                     } else {
                         isEnabled = false
                         requireActivity().onBackPressedDispatcher.onBackPressed()
@@ -571,6 +581,7 @@ class ReviewerFragment :
     private fun loadEpub(
         uri: Uri,
         fromLibrary: Boolean = false,
+        fromDeckList: Boolean = false,
     ) {
         val context = requireContext()
         viewLifecycleOwner.lifecycleScope.launch {
@@ -578,7 +589,7 @@ class ReviewerFragment :
                 withContext(Dispatchers.IO) { EpubReader.load(context, uri) }
             }.fold(
                 onSuccess = { book ->
-                    startEpub(book)
+                    startEpub(book, fromDeckList = fromDeckList)
                     if (!fromLibrary) {
                         // この画面から直接開いた本もライブラリへ登録し、
                         // トップ画面の一覧に並ぶようにする（登録に失敗しても
@@ -616,11 +627,15 @@ class ReviewerFragment :
             showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
             return
         }
-        loadEpub(Uri.fromFile(file), fromLibrary = true)
+        loadEpub(Uri.fromFile(file), fromLibrary = true, fromDeckList = true)
     }
 
-    private fun startEpub(book: EpubReader.Book) {
+    private fun startEpub(
+        book: EpubReader.Book,
+        fromDeckList: Boolean = false,
+    ) {
         epubBook = book
+        epubFromDeckList = fromDeckList
         // 復習UI（回答ボタン）を隠して読書モードにする
         binding.answerArea.isVisible = false
         val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
@@ -665,14 +680,30 @@ class ReviewerFragment :
                     EpubReader.saveParagraphCount(requireContext(), book.bookId, count)
                 }
             }
-            command == "close" -> finishEpubMode()
-            command == "error/empty" -> {
+            command == "close" -> {
+                // __vrEpubStop 経由の通知（DOM はスクリプト側で復元済み）。
+                // デッキリスト由来なら、この画面ごと閉じて一覧へ戻る。
+                val fromDeckList = epubFromDeckList
                 finishEpubMode()
-                showSnackbar(getString(R.string.vertical_typeset_epub_error_empty))
+                if (fromDeckList) requireActivity().finish()
+            }
+            command == "error/empty" -> {
+                val fromDeckList = epubFromDeckList
+                finishEpubMode()
+                if (fromDeckList) {
+                    requireActivity().finish()
+                } else {
+                    showSnackbar(getString(R.string.vertical_typeset_epub_error_empty))
+                }
             }
             command == "error/unsupported" -> {
+                val fromDeckList = epubFromDeckList
                 finishEpubMode()
-                showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
+                if (fromDeckList) {
+                    requireActivity().finish()
+                } else {
+                    showSnackbar(getString(R.string.vertical_typeset_epub_error_parse))
+                }
             }
         }
     }
@@ -683,10 +714,28 @@ class ReviewerFragment :
         finishEpubMode()
     }
 
+    /**
+     * 戻る操作で EPUB を閉じる。入口によって戻り先を変える：
+     * - デッキリストから開いた場合：背後で始まっている学習セッション
+     *   （前回学習したデッキ）には戻らず、この画面ごと終了して
+     *   デッキリストへ戻る。DOM の復元は不要（画面が破棄される）で、
+     *   読書位置は移動のたびに保存済み。
+     * - 学習中のレビュアーから開いた場合：従来どおり背後のカード表示へ戻る。
+     */
+    private fun closeEpub() {
+        if (epubFromDeckList) {
+            finishEpubMode()
+            requireActivity().finish()
+        } else {
+            exitEpub()
+        }
+    }
+
     /** EPUB モードの後片付け（複数経路から呼ばれても安全な冪等処理）。 */
     private fun finishEpubMode() {
         if (epubBook == null) return
         epubBook = null
+        epubFromDeckList = false
         binding.answerArea.isVisible = Prefs.showAnswerButtons
     }
 
