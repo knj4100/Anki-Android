@@ -191,7 +191,7 @@ globalThis.ankidroid.onTypeAnswerKeyDown = function (event) {
                 deltaX: Math.round(endX - startX),
                 deltaY: Math.round(endY - startY),
                 time: Date.now(),
-                scrollDirection: getScrollDirection(event.target),
+                scrollDirection: getScrollDirection(event.target, Math.round(endX - startX), Math.round(endY - startY)),
             });
         },
         { passive: true },
@@ -243,9 +243,20 @@ globalThis.ankidroid.onTypeAnswerKeyDown = function (event) {
      * Checks if an element or its parents are scrollable and returns the direction(s).
      * It traverses up the DOM from the event target, checking the first scrollable ancestor.
      * @param {HTMLElement} target - The element where the touch ended.
+     * @param {number} deltaX - The horizontal distance of the swipe.
+     * @param {number} deltaY - The vertical distance of the swipe.
      * @returns {'h'|'v'|'hv'|null} - The scroll direction(s) if found, otherwise null.
      */
-    function getScrollDirection(target) {
+    function getScrollDirection(target, deltaX, deltaY) {
+        // Fork: the vertical typeset view hooks this to make the decision
+        // direction-aware: at the end of the scroll range, a swipe in the
+        // direction that can no longer scroll is passed through as a gesture.
+        if (typeof window.__vrScrollDirection === "function") {
+            const hooked = window.__vrScrollDirection(target, deltaX, deltaY);
+            if (hooked !== undefined) {
+                return hooked;
+            }
+        }
         let node = target;
         while (node && node.nodeType === Node.ELEMENT_NODE) {
             const style = window.getComputedStyle(node);

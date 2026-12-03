@@ -167,3 +167,57 @@ html.vr-active #qa {
 #qa.vr-on > :not(#vr-back) {
   display: none !important;
 }
+
+/* ルビ（案3）：エンジンのレイアウト座標へ読みを重ねる層。
+   座標の原点は .vr-stone（SVG と同じ箱）に合わせる。 */
+.vr-stone {
+  position: relative;
+}
+.vr-ruby-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.vr-ruby-char {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* EPUB モード：ビューの下部に段落ナビ（前へ／次へ／閉じる）を置く */
+#vr-back.vr-epub {
+  display: flex;
+  flex-direction: column;
+}
+#vr-back.vr-epub #vr-flow {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+.vr-epub-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 10px;
+}
+.vr-epub-nav button {
+  font-size: 14px;
+  padding: 8px 14px;
+}
+.vr-epub-nav-label {
+  font-size: 13px;
+  opacity: 0.75;
+  white-space: nowrap;
+}
+.vr-epub-nav-title {
+  flex: 1 1 auto;
+  font-size: 13px;
+  opacity: 0.75;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
