@@ -256,7 +256,20 @@
         />
     <item
         android:id="@+id/action_vertical_typeset"
-        android:checkable="true"
         android:title="@string/vertical_typeset_title"
-        ankidroid:showAsAction="never"/>
+        ankidroid:showAsAction="never">
+        <menu>
+            <group android:checkableBehavior="single">
+                <item
+                    android:id="@+id/action_typeset_vertical"
+                    android:title="@string/vertical_typeset_mode_vertical" />
+                <item
+                    android:id="@+id/action_typeset_horizontal"
+                    android:title="@string/vertical_typeset_mode_horizontal" />
+                <item
+                    android:id="@+id/action_typeset_off"
+                    android:title="@string/vertical_typeset_mode_off" />
+            </group>
+        </menu>
+    </item>
 </menu>

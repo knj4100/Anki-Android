@@ -886,9 +886,17 @@ open class Reviewer :
                 Timber.i("Card Viewer:: Card Info")
                 openCardInfo()
             }
-            R.id.action_vertical_typeset -> {
-                Timber.i("Reviewer:: Vertical typeset toggle pressed")
-                toggleVerticalTypeset(item)
+            R.id.action_typeset_vertical -> {
+                Timber.i("Reviewer:: Typeset mode vertical pressed")
+                setTypesetMode(VerticalTypeset.Mode.VERTICAL)
+            }
+            R.id.action_typeset_horizontal -> {
+                Timber.i("Reviewer:: Typeset mode horizontal pressed")
+                setTypesetMode(VerticalTypeset.Mode.HORIZONTAL)
+            }
+            R.id.action_typeset_off -> {
+                Timber.i("Reviewer:: Typeset mode off pressed")
+                setTypesetMode(VerticalTypeset.Mode.OFF)
             }
             R.id.action_previous_card_info -> {
                 Timber.i("Card Viewer:: Previous Card Info")
@@ -1149,13 +1157,11 @@ open class Reviewer :
     }
 
     /**
-     * カード表示エリアの縦書き組版の ON/OFF を切り替え、表示中の面をその場で描き直す。
-     * レビュー自体の状態（表示中のカードや面）は変更しない。
+     * カード表示エリアの組版モード（縦書き／横書き／OFF）を切り替え、表示中の面を
+     * その場で描き直す。レビュー自体の状態（表示中のカードや面）は変更しない。
      */
-    private fun toggleVerticalTypeset(item: MenuItem) {
-        val enabled = !VerticalTypeset.isEnabled(this)
-        VerticalTypeset.setEnabled(this, enabled)
-        item.isChecked = enabled
+    private fun setTypesetMode(mode: VerticalTypeset.Mode) {
+        VerticalTypeset.setMode(this, mode)
         if (displayAnswer) {
             displayCardAnswer()
         } else {
@@ -1195,7 +1201,11 @@ open class Reviewer :
         Timber.d("onCreateOptionsMenu()")
         // NOTE: This is called every time a new question is shown via invalidate options menu
         menuInflater.inflate(R.menu.reviewer, menu)
-        menu.findItem(R.id.action_vertical_typeset)?.isChecked = VerticalTypeset.isEnabled(this)
+        when (VerticalTypeset.settings(this).mode) {
+            VerticalTypeset.Mode.VERTICAL -> menu.findItem(R.id.action_typeset_vertical)?.isChecked = true
+            VerticalTypeset.Mode.HORIZONTAL -> menu.findItem(R.id.action_typeset_horizontal)?.isChecked = true
+            VerticalTypeset.Mode.OFF -> menu.findItem(R.id.action_typeset_off)?.isChecked = true
+        }
         menu.findItem(R.id.action_flag).subMenu?.let { subMenu -> setupFlags(subMenu) }
         displayIcons(menu)
         actionButtons.setCustomButtonsStatus(menu)

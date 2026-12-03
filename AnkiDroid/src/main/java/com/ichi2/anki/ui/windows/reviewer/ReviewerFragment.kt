@@ -77,6 +77,7 @@ import com.ichi2.anki.utils.ext.collectInViewLifecycle
 import com.ichi2.anki.utils.ext.sharedPrefs
 import com.ichi2.anki.utils.ext.showDialogFragment
 import com.ichi2.anki.utils.ext.window
+import com.ichi2.anki.verticalreader.VerticalTypeset
 import com.ichi2.anki.workarounds.SafeWebViewLayout
 import com.ichi2.compose.theme.AnkiDroidTheme
 import com.ichi2.themes.Themes
@@ -128,12 +129,22 @@ class ReviewerFragment :
 
     private lateinit var tagsDialogFactory: TagsDialogFactory
 
-    override fun onLoadInitialHtml(): String =
-        stdHtml(
-            context = requireContext(),
-            extraJsAssets = listOf("scripts/ankidroid-reviewer.js", "scripts/type-answer.js"),
-            nightMode = Themes.isNightTheme,
-        )
+    override fun onLoadInitialHtml(): String {
+        val html =
+            stdHtml(
+                context = requireContext(),
+                extraJsAssets = listOf("scripts/ankidroid-reviewer.js", "scripts/type-answer.js"),
+                nightMode = Themes.isNightTheme,
+            )
+        // 組版表示（フォーク独自機能）が有効なときは、シェルHTMLに組版用スクリプトを
+        // 差し込む。スクリプト側が #qa の内容差し替えを監視して組み直す。
+        // 対象外のカード（画像・音声等）はスクリプト側で通常表示のままにされる。
+        return if (VerticalTypeset.isEnabled(requireContext())) {
+            VerticalTypeset.injectHtml(requireContext(), html)
+        } else {
+            html
+        }
+    }
 
     override fun onStart() {
         super.onStart()

@@ -1572,8 +1572,9 @@ abstract class AbstractFlashcardViewer :
     ) {
         if (card != null) {
             card.settings.mediaPlaybackRequiresUserGesture = cardMediaPlayer.config?.autoplay != true
-            // 縦書き組版が有効なときは、カードHTMLに組版用スクリプトを差し込んでから読み込む。
-            // スクリプト側で対象外のカード（画像・音声等）は通常表示のままにされる。
+            // 組版表示（縦書き／横書き）が有効なときは、カードHTMLに組版用スクリプトを
+            // 差し込んでから読み込む。スクリプト側で対象外のカード（画像・音声等）は
+            // 通常表示のままにされる。
             val htmlToLoad =
                 if (VerticalTypeset.isEnabled(this)) {
                     VerticalTypeset.injectHtml(this, content)
