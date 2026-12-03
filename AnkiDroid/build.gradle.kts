@@ -181,6 +181,20 @@ android {
         resValue("string", "ga_api_secret", apiKey)
     }
     signingConfigs {
+        // フォーク独自設定：環境変数 DEBUG_KEYSTORE_PATH が固定デバッグ用
+        // キーストアを指している場合、debug 署名をそれに固定する。
+        // CI では GitHub Actions の secret から復元したキーストアを使うため、
+        // ビルドのたびに署名が変わらなくなる（上書き更新が可能になる）。
+        // 未設定の場合は AGP 既定の debug キーストアを使う。
+        getByName("debug") {
+            val fixedDebugKeystorePath = System.getenv("DEBUG_KEYSTORE_PATH")
+            if (!fixedDebugKeystorePath.isNullOrEmpty()) {
+                storeFile = file(fixedDebugKeystorePath)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         create("release") {
             val keystorePath = System.getenv("KEYSTOREPATH")
             if (keystorePath != null && !keystorePath.trim().isEmpty()) {

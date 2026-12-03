@@ -37,6 +37,21 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # 固定デバッグ署名：secret に base64 で保管したキーストアを復元し、
+      # DEBUG_KEYSTORE_PATH で gradle に渡す（build.gradle.kts の debug
+      # signingConfig が参照）。これにより毎回同じ署名でビルドできる。
+      - name: Restore fixed debug keystore
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/fixed-debug.keystore"
+            echo "DEBUG_KEYSTORE_PATH=$RUNNER_TEMP/fixed-debug.keystore" >> "$GITHUB_ENV"
+            echo "Fixed debug keystore restored."
+          else
+            echo "::warning::DEBUG_KEYSTORE_B64 secret is not set; falling back to ephemeral debug signing"
+          fi
+
       # Maven Central の 429（レート制限）など一時的な取得失敗に備え、
       # 上流の compare_apk_size.yml と同様にリトライ付きで実行する
       - name: Assemble debug APK
