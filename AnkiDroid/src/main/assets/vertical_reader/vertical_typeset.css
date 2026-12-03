@@ -50,6 +50,12 @@
   line-break: strict;
   white-space: pre-wrap;
 }
+/* EPUB のリンク範囲（フォールバック表示側）。組版表示側はエンジンの
+   spans で同じ色を付ける。彩度を抑えたスティールブルーで、ライト／
+   ダーク両背景で視認できる中明度（JS の EPUB_LINK_COLOR と一致）。 */
+.vr-fallback .vr-link {
+  color: #5B84AE;
+}
 .vr-stone svg {
   display: block;
 }
