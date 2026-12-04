@@ -145,8 +145,29 @@
   var epub = null; // { title, paragraphs, index, active, chapterTitles, toc }
   var epubPendingChapters = []; // [{ html, base }] base は章ファイルの EPUB 内パス
   var epubPendingStart = null;
-  // EPUB 内の画像（解決済みパス -> data URI）。Kotlin 側が章に続けて渡す。
+  // EPUB 内の画像。v13 からは画像バイト列（data URI）を先行供給せず、
+  // パスの一覧だけを持ち、表示時に epubimg: スキームの URL として
+  // Kotlin 側（shouldInterceptRequest）から引く。__vrEpubAddImage で
+  // data URI が直接渡された場合の互換用に epubImages（パス -> data URI）
+  // も残す。
   var epubImages = {};
+  var epubImagePaths = {}; // パス -> true（存在する画像の集合）
+  // ---- EPUB：遅延抽出の状態（v13） -------------------------------------
+  // 本を開いた直後は開始位置の章だけを抽出し、残りの章は裏で順次
+  // 抽出する。epub.paragraphs は「本全体の段落インデックス」で
+  // 位置づけられ、未抽出の章の範囲は穴（undefined）になる。
+  // 現在の段落より前の章は必ず配置済みという不変条件により、
+  // epub.index は抽出の進行に影響されない本全体のインデックスで
+  // あり続ける（保存位置・位置チップの分母の意味が変わらない）。
+  var epubSupplyOpen = false; // Kotlin からの供給中かどうか
+  var epubBookChapters = []; // 開始済みの本の章 [{ html, base }]
+  var epubChapterIndexByPath = {}; // 章パス -> 章インデックス（リンク解決用）
+  var epubBookToc = []; // 開始済みの本の目次
+  var epubChapterData = []; // ci -> { items, idInfo, idIndex, title, placed }
+  var epubChapterCounts = []; // ci -> 段落数（判明していれば数値、未抽出は null）
+  var epubCoverOffset = 0; // 表紙を先頭に差し込む場合の 1
+  var epubBackgroundTimer = null;
+  var epubLastCountsNotifyAt = 0; // counts/ 通知の間引き用
   // 書籍 CSS（Kotlin 側が __vrEpubAddCss で渡す外部スタイルシート）と
   // 章内 <style> を簡易解釈したルール群。抽出中は epubAllRules
   // （書籍 CSS + 現在の章の <style>）がカスケードの対象になる。
@@ -578,10 +599,21 @@
     return image.getAttribute('href') || image.getAttribute('xlink:href');
   }
 
-  // 参照を data URI へ解決する。解決できなければ null（その画像だけ落とす）。
+  // 画像の URL（epubimg: スキーム）。Kotlin 側が
+  // shouldInterceptRequest で受けて、その場で EPUB から取り出す。
+  function epubImageUrl(path) {
+    return 'epubimg:///' + path.split('/').map(function (part) {
+      return encodeURIComponent(part);
+    }).join('/');
+  }
+
+  // 参照を画像 URL へ解決する。解決できなければ null（その画像だけ落とす）。
   function lookupEpubImage(baseDir, src) {
     if (!src) return null;
-    return epubImages[resolveEpubPath(baseDir, src)] || null;
+    var path = resolveEpubPath(baseDir, src);
+    if (epubImages[path]) return epubImages[path];
+    if (epubImagePaths[path]) return epubImageUrl(path);
+    return null;
   }
 
   function chapterTextOnly(clean) {
@@ -1654,6 +1686,37 @@
 
     function epubGoTo(index) {
       if (!epub || !epub.active) return;
+      if (typeof index !== 'number' || isNaN(index)) return;
+      if (!epub.paragraphs[index]) {
+        // 目標がまだ配置されていない章にある場合は、先に抽出する。
+        // 前進時は現在の章の次から順に、ジャンプ時は章を特定して抽出する。
+        if (index > epub.index) {
+          var current = epub.paragraphs[epub.index];
+          var curChapter = current && typeof current.chapter === 'number'
+            ? current.chapter : -1;
+          var guard = 0;
+          while (!epub.paragraphs[index] && curChapter >= 0 &&
+            guard++ <= epubBookChapters.length) {
+            if (!epubEnsureChapter(curChapter + 1)) break;
+            curChapter++;
+          }
+        }
+        if (!epub.paragraphs[index]) {
+          var targetChapter = epubChapterForIndex(index);
+          if (targetChapter >= 0) epubEnsureChapter(targetChapter);
+        }
+        if (!epub.paragraphs[index]) {
+          // それでも配置できなければ、配置済みの範囲内で最も近い位置へ
+          if (index > epub.index) {
+            var last = epub.paragraphs.length - 1;
+            while (last > epub.index && !epub.paragraphs[last]) last--;
+            if (last === epub.index) return;
+            index = last;
+          } else {
+            return;
+          }
+        }
+      }
       var clamped = Math.max(0, Math.min(index, epub.paragraphs.length - 1));
       if (clamped === epub.index && qa.querySelector('#vr-epub-content')) return;
       hideEpubNote();
@@ -1686,13 +1749,17 @@
     }
 
     // 位置チップの文面。今いる章の名前が分かれば併記する。
+    // 総数は、全章の抽出が済んでいれば正確な値、まだなら現時点で
+    // 配置済みの範囲（裏の抽出が進むにつれて増えていく）。
     function epubIndicatorText() {
       var item = epub.paragraphs[epub.index];
       var chapterTitle = null;
       if (item && epub.chapterTitles && item.chapter != null && item.chapter >= 0) {
         chapterTitle = epub.chapterTitles[item.chapter];
       }
-      var pos = (epub.index + 1) + ' / ' + epub.paragraphs.length;
+      var total = epubKnownTotal();
+      var denom = total >= 0 ? total : epub.paragraphs.length;
+      var pos = (epub.index + 1) + ' / ' + denom;
       return chapterTitle ? chapterTitle + '　' + pos : pos;
     }
 
@@ -1764,6 +1831,13 @@
       if (!link || !epub) return;
       var key = link.chapter + '#' + link.fragment;
       var info = link.fragment ? epubIdInfo[key] : null;
+      if (!info && link.fragment && link.chapter != null &&
+        !(epubChapterData[link.chapter] && epubChapterData[link.chapter].placed)) {
+        // リンク先の章が未配置なら先に抽出する（脚注・ジャンプ共通）
+        if (epubEnsureChapter(link.chapter)) {
+          info = epubIdInfo[key] || null;
+        }
+      }
       var isNote = link.noteref ||
         (info && (info.tag === 'ASIDE' || /note|footnote/i.test(link.fragment || '')));
       if (isNote && info && info.text) {
@@ -2014,8 +2088,10 @@
       exitEpub: exitEpub,
       // 目次からのジャンプ（Kotlin 側の目次ダイアログから呼ばれる）。
       // フラグメントがあればその要素を含む段落へ、なければ章の先頭へ。
+      // 未抽出の章はその場で抽出してから移動する（遅延抽出）。
       goToChapter: function (chapter, fragment) {
         if (!epub || !epub.active) return;
+        epubEnsureChapter(chapter);
         var key = chapter + '#' + (fragment || '');
         if (fragment && typeof epubIdIndex[key] === 'number') {
           epubGoTo(epubIdIndex[key]);
@@ -2074,12 +2150,20 @@
   };
 
   // ---- EPUB の入口（Kotlin 側から呼ばれる） ------------------------------
-  // Kotlin 側は「CSS → 目次 → 章（+章ファイルのパス）→ 画像
-  // （パス -> data URI）→ 開始」の順に渡す。章の受け付けが新しい本の
-  // 先頭になるため、そこで画像マップをリセットする（前の本の画像が
-  // 残らないように）。CSS は本ごとに最低1回呼ばれる前提で、最初の
-  // 呼び出しで前書籍のルールを破棄する。
+  // Kotlin 側は「CSS → 目次 → 画像パス一覧 → 章（まとめて）→ 開始」の
+  // 順に渡す。供給の開始（前回の開始／停止で閉じた状態からの最初の
+  // 呼び出し）で、前書籍の保留分（章・画像）を破棄する。CSS は本ごとに
+  // 最低1回呼ばれる前提で、最初の呼び出しで前書籍のルールを破棄する。
+  function epubBeginSupply() {
+    if (epubSupplyOpen) return;
+    epubSupplyOpen = true;
+    epubPendingChapters = [];
+    epubImages = {};
+    epubImagePaths = {};
+  }
+
   window.__vrEpubAddCss = function (cssText) {
+    epubBeginSupply();
     if (!epubCssReceiving) {
       epubCssRules = [];
       epubCssReceiving = true;
@@ -2090,6 +2174,7 @@
   };
 
   window.__vrEpubAddToc = function (json) {
+    epubBeginSupply();
     try {
       var parsed = JSON.parse(json);
       epubPendingToc = Array.isArray(parsed) ? parsed : [];
@@ -2100,10 +2185,47 @@
 
   window.__vrEpubAddChapter = function (html, base) {
     if (typeof html !== 'string' || !html) return;
-    if (!epubPendingChapters.length) epubImages = {};
+    epubBeginSupply();
     epubPendingChapters.push({ html: html, base: base || '' });
   };
 
+  // 章のまとめ渡し（v13）：[{ html, base }] の JSON 配列を一度に受け取る。
+  // evaluateJavascript の往復回数と、巨大な文字列リテラルの受け渡しを
+  // 減らすため、Kotlin 側は章を適度な大きさのバッチに分けて渡す。
+  window.__vrEpubAddChapters = function (json) {
+    epubBeginSupply();
+    var list;
+    try {
+      list = JSON.parse(json);
+    } catch (e) {
+      return;
+    }
+    if (!Array.isArray(list)) return;
+    list.forEach(function (ch) {
+      if (ch && typeof ch.html === 'string' && ch.html) {
+        epubPendingChapters.push({ html: ch.html, base: ch.base || '' });
+      }
+    });
+  };
+
+  // 画像はパス一覧だけを受け取る（v13）。バイト列は表示時に
+  // epubimg: スキームで Kotlin 側から引くため、先行して送らない。
+  window.__vrEpubSetImages = function (json) {
+    epubBeginSupply();
+    var list;
+    try {
+      list = JSON.parse(json);
+    } catch (e) {
+      return;
+    }
+    if (!Array.isArray(list)) return;
+    epubImagePaths = {};
+    list.forEach(function (path) {
+      if (typeof path === 'string' && path) epubImagePaths[path] = true;
+    });
+  };
+
+  // 互換用：data URI を直接渡す場合（その画像だけ即時解決できる）。
   window.__vrEpubAddImage = function (path, dataUri) {
     if (typeof path === 'string' && path && typeof dataUri === 'string' && dataUri) {
       epubImages[path] = dataUri;
@@ -2156,6 +2278,186 @@
     }
   };
 
+  // ---- EPUB：遅延抽出（v13） -------------------------------------------
+  // 章を抽出して結果を保持する（抽出済みならそれを返す）。
+  // 章タイトルは目次ラベル優先、無ければ最初の見出し（従来と同じ）。
+  function epubExtractChapter(ci) {
+    var data = epubChapterData[ci];
+    if (data) return data;
+    var result;
+    try {
+      result = extractParagraphsFromChapter(
+        epubBookChapters[ci], ci, epubChapterIndexByPath);
+    } catch (e) {
+      // 1章の抽出例外で本全体を落とさない（その章だけ読み飛ばす）
+      result = { items: [], firstHeading: null, idInfo: {}, idIndex: {} };
+    }
+    var tocTitle = null;
+    for (var ti = 0; ti < epubBookToc.length; ti++) {
+      if (epubBookToc[ti] && epubBookToc[ti].chapter === ci && epubBookToc[ti].title) {
+        tocTitle = epubBookToc[ti].title;
+        break;
+      }
+    }
+    var title = tocTitle || result.firstHeading || null;
+    result.items.forEach(function (item, ii) {
+      item.chapter = ci;
+      if (ii === 0) {
+        item.chapterStart = true;
+        item.chapterTitle = title;
+      }
+    });
+    data = {
+      items: result.items, idInfo: result.idInfo, idIndex: result.idIndex,
+      title: title, placed: false
+    };
+    epubChapterData[ci] = data;
+    epubChapterCounts[ci] = result.items.length;
+    return data;
+  }
+
+  // ci より前の章の段落数がすべて判明しているか（配置の前提）。
+  function epubChapterStartKnown(ci) {
+    for (var i = 0; i < ci; i++) {
+      if (typeof epubChapterCounts[i] !== 'number') return false;
+    }
+    return true;
+  }
+
+  function epubChapterStartOf(ci) {
+    var start = epubCoverOffset;
+    for (var i = 0; i < ci; i++) start += epubChapterCounts[i] || 0;
+    return start;
+  }
+
+  // 抽出済みの章を、本全体の段落配列の正しい位置へ配置する。
+  function epubPlaceChapter(ci) {
+    var data = epubChapterData[ci];
+    if (!data || data.placed || !epub) return false;
+    if (!epubChapterStartKnown(ci)) return false;
+    var start = epubChapterStartOf(ci);
+    epubChapterStarts[ci] = start;
+    epub.chapterTitles[ci] = data.title;
+    for (var j = 0; j < data.items.length; j++) {
+      epub.paragraphs[start + j] = data.items[j];
+    }
+    Object.keys(data.idInfo).forEach(function (k) { epubIdInfo[k] = data.idInfo[k]; });
+    Object.keys(data.idIndex).forEach(function (k) {
+      epubIdIndex[k] = data.idIndex[k] + start;
+    });
+    data.placed = true;
+    return true;
+  }
+
+  // ジャンプ等で必要になった章を、その場で抽出して配置する。
+  // 配置には前の章の段落数が必要なので、未判明なら前の章も抽出する
+  // （抽出はするが配置は対象章だけ。残りは裏の抽出が順に配置する）。
+  function epubEnsureChapter(ci) {
+    if (!epub || ci < 0 || ci >= epubBookChapters.length) return false;
+    epubExtractChapter(ci);
+    for (var i = 0; i < ci; i++) {
+      if (typeof epubChapterCounts[i] !== 'number') epubExtractChapter(i);
+    }
+    epubPlaceChapter(ci);
+    var data = epubChapterData[ci];
+    return !!(data && data.placed);
+  }
+
+  // 本全体の段落インデックスから章を引く（全章の段落数が判明して
+  // いるときだけ解決できる。できなければ -1）。
+  function epubChapterForIndex(index) {
+    var acc = epubCoverOffset;
+    for (var ci = 0; ci < epubBookChapters.length; ci++) {
+      var n = epubChapterCounts[ci];
+      if (typeof n !== 'number') return -1;
+      if (index < acc + n) return ci;
+      acc += n;
+    }
+    return -1;
+  }
+
+  function epubAllCountsKnown() {
+    if (!epubBookChapters.length) return false;
+    for (var ci = 0; ci < epubBookChapters.length; ci++) {
+      if (typeof epubChapterCounts[ci] !== 'number') return false;
+    }
+    return true;
+  }
+
+  // 段落総数（表紙込み）。全章の段落数が判明していなければ -1。
+  function epubKnownTotal() {
+    if (!epubAllCountsKnown()) return -1;
+    var total = epubCoverOffset;
+    epubChapterCounts.forEach(function (n) { total += n || 0; });
+    return total;
+  }
+
+  // 章ごとの段落数を Kotlin 側へ知らせる（次回開くときの開始章の
+  // 特定と、総数の即時確定に使うキャッシュ。-1 は未判明）。
+  function notifyEpubCounts() {
+    epubNotify('counts/' + JSON.stringify(epubChapterCounts.map(function (n) {
+      return typeof n === 'number' ? n : -1;
+    })));
+  }
+
+  // ---- EPUB：裏での逐次抽出 -------------------------------------------
+  // 開始画面を出したあと、残りの章を少しずつ抽出・配置する。
+  // 1回の実行は短時間で区切り、スクロールやスワイプを妨げない。
+  function epubNextUnplaced() {
+    for (var ci = 0; ci < epubBookChapters.length; ci++) {
+      var data = epubChapterData[ci];
+      if (!data || !data.placed) return ci;
+    }
+    return -1;
+  }
+
+  function scheduleEpubBackground() {
+    if (epubBackgroundTimer != null) return;
+    if (!epub || !epub.active) return;
+    if (epubNextUnplaced() < 0) return;
+    epubBackgroundTimer = setTimeout(runEpubBackground, 30);
+  }
+
+  function stopEpubBackground() {
+    if (epubBackgroundTimer != null) {
+      clearTimeout(epubBackgroundTimer);
+      epubBackgroundTimer = null;
+    }
+  }
+
+  function runEpubBackground() {
+    epubBackgroundTimer = null;
+    if (!epub || !epub.active) return;
+    var deadline = Date.now() + 24;
+    var progressed = false;
+    while (true) {
+      var ci = epubNextUnplaced();
+      if (ci < 0) break;
+      if (!epubChapterData[ci]) epubExtractChapter(ci);
+      epubPlaceChapter(ci);
+      progressed = true;
+      if (Date.now() >= deadline) break;
+    }
+    if (progressed) {
+      // 章ごとの段落数キャッシュは、頻繁に送ると通知が煩くなるため
+      // 間引く（完了時は必ず送る）。
+      if (Date.now() - epubLastCountsNotifyAt >= 1000) {
+        epubLastCountsNotifyAt = Date.now();
+        notifyEpubCounts();
+      }
+      notifyEpubTocActive();
+    }
+    if (epubNextUnplaced() < 0) {
+      // 全章の配置が終わった：総数を確定させる
+      var total = epubKnownTotal();
+      if (total >= 0) epubNotify('total/' + total);
+      epubLastCountsNotifyAt = Date.now();
+      notifyEpubCounts();
+    } else {
+      scheduleEpubBackground();
+    }
+  }
+
   function epubStartImpl(payload) {
     if (!payload) return;
     if (document.getElementById('content')) {
@@ -2163,89 +2465,123 @@
       epubNotify('error/unsupported');
       return;
     }
+    stopEpubBackground();
     var toc = epubPendingToc || [];
     epubPendingToc = null;
     epubDirection = payload.direction || detectBookDirection();
     // その本についてユーザーが以前に選んだ向き（あれば本の指定より優先）
     epubUserDirection = payload.userDirection || null;
-    var chapterIndexByPath = {};
-    epubPendingChapters.forEach(function (ch, i) {
-      if (ch.base) chapterIndexByPath[ch.base] = i;
-    });
-    var paragraphs = [];
-    var chapterStarts = [];
-    var chapterTitles = [];
-    var idInfo = {};
-    var idIndex = {};
-    epubPendingChapters.forEach(function (chapter, ci) {
-      chapterStarts.push(paragraphs.length);
-      var result;
-      try {
-        result = extractParagraphsFromChapter(chapter, ci, chapterIndexByPath);
-      } catch (e) {
-        // 1章の抽出例外で本全体を落とさない（その章だけ読み飛ばす）
-        result = { items: [], firstHeading: null, idInfo: {}, idIndex: {} };
-      }
-      var tocTitle = null;
-      for (var ti = 0; ti < toc.length; ti++) {
-        if (toc[ti] && toc[ti].chapter === ci && toc[ti].title) {
-          tocTitle = toc[ti].title;
-          break;
-        }
-      }
-      var title = tocTitle || result.firstHeading || null;
-      chapterTitles.push(title);
-      result.items.forEach(function (item, ii) {
-        item.chapter = ci;
-        if (ii === 0) {
-          item.chapterStart = true;
-          item.chapterTitle = title;
-        }
-        paragraphs.push(item);
-      });
-      Object.assign(idInfo, result.idInfo);
-      var offset = chapterStarts[ci];
-      Object.keys(result.idIndex).forEach(function (k) {
-        idIndex[k] = result.idIndex[k] + offset;
-      });
-    });
+    epubBookChapters = epubPendingChapters;
     epubPendingChapters = [];
+    epubSupplyOpen = false;
     epubCssReceiving = false;
-    // 表紙：本の先頭が同じ画像でなければ、先頭の画面として差し込む
-    if (payload.cover && typeof payload.cover === 'string' && paragraphs.length) {
-      var first = paragraphs[0];
-      if (!(first && first.image === payload.cover)) {
-        paragraphs.unshift({ image: payload.cover, chapter: -1, cover: true });
-        chapterStarts = chapterStarts.map(function (n) { return n + 1; });
-        Object.keys(idIndex).forEach(function (k) { idIndex[k] += 1; });
+    epubChapterIndexByPath = {};
+    epubBookChapters.forEach(function (ch, i) {
+      if (ch.base) epubChapterIndexByPath[ch.base] = i;
+    });
+    epubBookToc = toc;
+    epubChapterData = [];
+    epubChapterCounts = [];
+    var cachedCounts = Array.isArray(payload.chapterCounts) ? payload.chapterCounts : null;
+    for (var ci = 0; ci < epubBookChapters.length; ci++) {
+      var cached = cachedCounts ? cachedCounts[ci] : null;
+      epubChapterCounts.push(typeof cached === 'number' && cached >= 0 ? cached : null);
+    }
+    epubIdInfo = {};
+    epubIdIndex = {};
+    epubChapterStarts = [];
+    epubCoverOffset = 0;
+    epubLastCountsNotifyAt = 0;
+    epubLastTocActive = null;
+
+    epub = {
+      title: payload.title || '',
+      paragraphs: [],
+      chapterTitles: [],
+      toc: toc,
+      index: 0,
+      active: true
+    };
+
+    // 表紙：本の先頭が同じ画像でなければ、先頭の画面として差し込む。
+    // 重複判定には第0章の最初の項目が要るため、第0章は開始時に抽出する。
+    var coverUrl = null;
+    if (typeof payload.coverPath === 'string' && payload.coverPath) {
+      coverUrl = epubImageUrl(payload.coverPath);
+    } else if (typeof payload.cover === 'string' && payload.cover) {
+      coverUrl = payload.cover; // 互換（data URI 等が直接渡された場合）
+    }
+    if (coverUrl && epubBookChapters.length) {
+      var firstData = epubExtractChapter(0);
+      var firstItem = firstData.items[0];
+      if (!(firstItem && firstItem.image === coverUrl)) {
+        epubCoverOffset = 1;
+        epub.paragraphs[0] = { image: coverUrl, chapter: -1, cover: true };
       }
     }
-    if (!paragraphs.length) {
+
+    // 開始位置を含む章を特定する。段落数が未判明の章は抽出して数える
+    // （開始章とそれより前の章は、開始時にまとめて抽出・配置される）。
+    // キャッシュは段落数だけなので、開始章の項目自体は必ず抽出する。
+    var startIndex = typeof payload.startIndex === 'number' ? payload.startIndex : 0;
+    var startChapter = -1;
+    var acc = epubCoverOffset;
+    for (var cj = 0; cj < epubBookChapters.length; cj++) {
+      if (typeof epubChapterCounts[cj] !== 'number') epubExtractChapter(cj);
+      if (startIndex < acc + epubChapterCounts[cj]) {
+        startChapter = cj;
+        epubExtractChapter(cj);
+        break;
+      }
+      acc += epubChapterCounts[cj];
+    }
+    if (startChapter < 0) {
+      startChapter = epubBookChapters.length - 1;
+      if (startChapter >= 0) epubExtractChapter(startChapter);
+    }
+    for (var cp = 0; cp <= startChapter && cp < epubBookChapters.length; cp++) {
+      epubPlaceChapter(cp);
+    }
+
+    // 開始位置に表示できる項目が無い（開始章が空・保存位置が古い等）
+    // 場合は、後続の章も抽出して表示できる位置へ寄せる。
+    var lastPlaced = epub.paragraphs.length - 1;
+    while (lastPlaced >= 0 && !epub.paragraphs[lastPlaced]) lastPlaced--;
+    if (lastPlaced < 0 || !epub.paragraphs[Math.min(startIndex, lastPlaced)]) {
+      var cn = startChapter + 1;
+      while (lastPlaced < 0 && cn < epubBookChapters.length) {
+        epubExtractChapter(cn);
+        epubPlaceChapter(cn);
+        cn++;
+        lastPlaced = epub.paragraphs.length - 1;
+        while (lastPlaced >= 0 && !epub.paragraphs[lastPlaced]) lastPlaced--;
+      }
+    }
+    if (lastPlaced < 0) {
+      epub = null;
       epubNotify('error/empty');
       return;
     }
-    epubIdInfo = idInfo;
-    epubIdIndex = idIndex;
-    epubChapterStarts = chapterStarts;
-    var startIndex = typeof payload.startIndex === 'number' ? payload.startIndex : 0;
-    epub = {
-      title: payload.title || '',
-      paragraphs: paragraphs,
-      chapterTitles: chapterTitles,
-      toc: toc,
-      index: Math.max(0, Math.min(startIndex, paragraphs.length - 1)),
-      active: true
-    };
-    // 段落総数を Kotlin 側へ知らせる（トップ画面の一覧表示用）
-    epubNotify('total/' + paragraphs.length);
+    var index = Math.max(0, Math.min(startIndex, lastPlaced));
+    while (index > 0 && !epub.paragraphs[index]) index--;
+    epub.index = index;
     if (newEnv) {
       newEnv.enterEpub();
       epubNotify('save/' + epub.index);
+      // 最初の画面が出たことを知らせる（読み込み中表示を外す合図）
+      epubNotify('ready');
     } else {
       // エンジン読み込み完了後に開始する
       epubPendingStart = true;
     }
+    // 段落数がすべて判明していれば（キャッシュのある本）総数を即時に確定
+    var knownTotal = epubKnownTotal();
+    if (knownTotal >= 0) {
+      epubNotify('total/' + knownTotal);
+      notifyEpubCounts();
+    }
     notifyEpubTocActive();
+    scheduleEpubBackground();
   }
 
   window.__vrEpubGoToChapter = function (chapter, fragment) {
@@ -2262,10 +2598,17 @@
   };
 
   window.__vrEpubStop = function () {
+    stopEpubBackground();
     if (newEnv) newEnv.exitEpub();
     epub = null;
     epubPendingStart = null;
+    epubSupplyOpen = false;
     epubImages = {};
+    epubImagePaths = {};
+    epubBookChapters = [];
+    epubChapterData = [];
+    epubChapterCounts = [];
+    epubCoverOffset = 0;
     epubDirection = null;
     epubUserDirection = null;
     epubIdInfo = {};
@@ -2288,6 +2631,7 @@
         epubPendingStart = null;
         newEnv.enterEpub();
         epubNotify('save/' + epub.index);
+        epubNotify('ready');
       }
     });
   }
