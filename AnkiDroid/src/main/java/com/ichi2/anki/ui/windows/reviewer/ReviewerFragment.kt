@@ -1376,9 +1376,9 @@ class ReviewerFragment :
         // それ以外は従来どおり親クラス（ViewerResourceHandler）へ委ねる。
         override fun shouldInterceptRequest(
             view: WebView?,
-            request: WebResourceRequest?,
+            request: WebResourceRequest,
         ): WebResourceResponse? {
-            val url = request?.url
+            val url = request.url
             if (url != null && url.scheme == EPUB_IMAGE_SCHEME) {
                 return epubImageResponse(url)
             }
