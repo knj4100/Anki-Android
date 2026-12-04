@@ -4,12 +4,16 @@ package com.ichi2.anki.verticalreader
 
 import android.content.Context
 import android.net.Uri
-import android.util.Base64
 import androidx.core.content.edit
 import com.ichi2.anki.common.preferences.sharedPrefs
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.File
 import java.security.MessageDigest
+import java.util.zip.Inflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 /**
@@ -18,8 +22,12 @@ import java.util.zip.ZipInputStream
  * ZIP を展開し、META-INF/container.xml → OPF を辿って spine 順の
  * 章（XHTML 文字列）を返す。段落の抽出は WebView 側のスクリプト
  * （vertical_typeset.js）が行うため、ここでは文書の取り出しまでを担う。
- * 画像は manifest の画像メディアタイプのものを data URI 化して一緒に渡し、スクリプト側が
- * 章ファイルのパスを起点に参照を解決して本文中の位置へ配置する。
+ *
+ * 画像は開くときに読み込まない（v13 の性能改善）。パスとメディア
+ * タイプの一覧だけを [Book] に持たせ、バイト列は表示が必要になった
+ * 時点で [Book.imageSource] から引く（WebView の epubimg: スキーム
+ * 経由）。ZIP の走査も、セントラルディレクトリから必要なエントリ
+ * だけを読む方式にし、全エントリの展開を避ける。
  *
  * - 本文が暗号化された EPUB は開かない。ただし encryption.xml が
  *   あっても、暗号化対象がフォントのみ（フォント難読化）の本は本文が
@@ -29,20 +37,36 @@ import java.util.zip.ZipInputStream
  *   スケジューラには一切触れない。
  */
 object EpubReader {
+    /**
+     * 画像バイト列の遅延取得口。開くときには読み込まず、表示時に
+     * パスで引く。ファイル-backed の実装は [Closeable] も実装し、
+     * 本を閉じるときに解放できる。
+     */
+    interface ImageSource {
+        /** そのパスの画像バイト列。無ければ（または上限超過なら）null。 */
+        fun bytes(path: String): ByteArray?
+    }
+
+    private object NoImageSource : ImageSource {
+        override fun bytes(path: String): ByteArray? = null
+    }
+
     data class Book(
         val bookId: String,
         val title: String,
         val chapters: List<String>,
         /** [chapters] と同じ順の、EPUB 内での章ファイルのパス（画像参照の解決用）。 */
         val chapterPaths: List<String> = emptyList(),
-        /** EPUB 内の画像パス -> data URI。本文中の画像配置用。 */
-        val images: Map<String, String> = emptyMap(),
+        /** EPUB 内の画像パス -> メディアタイプ。本文中の画像配置用（パス一覧）。 */
+        val imageMediaTypes: Map<String, String> = emptyMap(),
+        /** 画像バイト列の遅延取得口（表示時に [imageMediaTypes] のパスで引く）。 */
+        val imageSource: ImageSource = NoImageSource,
         /** 著者（dc:creator の先頭）。なければ空文字。 */
         val creator: String = "",
         /** 目次（nav / NCX）の項目。 */
         val toc: List<TocEntry> = emptyList(),
-        /** 表紙画像の data URI。なければ null。 */
-        val coverDataUri: String? = null,
+        /** 表紙画像の EPUB 内パス。なければ null。 */
+        val coverPath: String? = null,
         /**
          * 本ごとの組版の向き指定（"vertical" / "horizontal"）。
          * spine の page-progression-direction 由来（rtl→縦書き）。
@@ -73,13 +97,18 @@ object EpubReader {
 
     private const val KEY_POSITION_PREFIX = "epubReaderPosition:"
     private const val KEY_PARAGRAPH_COUNT_PREFIX = "epubReaderParagraphCount:"
+    private const val KEY_CHAPTER_COUNTS_PREFIX = "epubReaderChapterCounts:"
     private const val KEY_DIRECTION_PREFIX = "epubReaderDirection:"
+
+    /**
+     * 章ごとの段落数キャッシュの形式バージョン。スクリプト側の抽出
+     * 仕様が変わったら上げ、古い形式のキャッシュを使わないようにする。
+     */
+    private const val CHAPTER_COUNTS_VERSION = "v1"
     private const val MAX_EPUB_BYTES = 300L * 1024 * 1024
 
     /** 1枚の画像の上限。これを超える画像は取り込まない（その画像だけ欠落する）。 */
     private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
-
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "svg")
 
     private val FONT_EXTENSIONS = setOf("ttf", "otf", "woff", "woff2")
 
@@ -173,6 +202,40 @@ object EpubReader {
     }
 
     /**
+     * 章ごとの段落数（スクリプト側が抽出のたびに通知するもの）。
+     * 次回その本を開くとき、開始位置を含む章を先に特定して残りの
+     * 章の抽出を後回しにするために使う。未判明の章は -1。
+     * 形式バージョンが合わない保存値は使わない（null を返す）。
+     */
+    fun chapterCounts(
+        context: Context,
+        bookId: String,
+    ): List<Int>? {
+        val raw =
+            context.sharedPrefs().getString(KEY_CHAPTER_COUNTS_PREFIX + bookId, null)
+                ?: return null
+        if (!raw.startsWith("$CHAPTER_COUNTS_VERSION:")) return null
+        return raw.removePrefix("$CHAPTER_COUNTS_VERSION:")
+            .split(',')
+            .map { it.toIntOrNull() ?: -1 }
+    }
+
+    /** 章ごとの段落数を保存する（-1 は未判明の章）。 */
+    fun saveChapterCounts(
+        context: Context,
+        bookId: String,
+        counts: List<Int>,
+    ) {
+        if (counts.isEmpty()) return
+        context.sharedPrefs().edit {
+            putString(
+                KEY_CHAPTER_COUNTS_PREFIX + bookId,
+                CHAPTER_COUNTS_VERSION + ":" + counts.joinToString(","),
+            )
+        }
+    }
+
+    /**
      * その本についてユーザーが選んだ向き（"vertical" / "horizontal"）。
      * 本自体の向き指定とは別の設定として保持し、無ければ null。
      */
@@ -206,6 +269,7 @@ object EpubReader {
         context.sharedPrefs().edit {
             remove(KEY_POSITION_PREFIX + bookId)
             remove(KEY_PARAGRAPH_COUNT_PREFIX + bookId)
+            remove(KEY_CHAPTER_COUNTS_PREFIX + bookId)
             remove(KEY_DIRECTION_PREFIX + bookId)
         }
     }
@@ -218,6 +282,12 @@ object EpubReader {
         context: Context,
         uri: Uri,
     ): Book {
+        // ライブラリ内の本（file: URI）はファイルを丸ごとメモリへ
+        // 読まず、ZipFile で開いて必要なエントリだけを読む。
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { File(it) }
+            if (file != null && file.isFile) return loadFromFile(file)
+        }
         val bytes =
             context.contentResolver.openInputStream(uri)?.use { input ->
                 val out = ByteArrayOutputStream()
@@ -236,6 +306,28 @@ object EpubReader {
         return parse(bytes)
     }
 
+    /** ファイルから直接開く（書籍 ID は内容をストリームでハッシュして求める）。 */
+    private fun loadFromFile(file: File): Book {
+        if (file.length() > MAX_EPUB_BYTES) throw ParseException("EPUB is too large")
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val bookId = digest.digest().joinToString("") { "%02x".format(it) }.take(24)
+        val zip = ZipFile(file)
+        try {
+            return parseFromIndex(FileEntryIndex(zip), bookId)
+        } catch (e: Exception) {
+            runCatching { zip.close() }
+            throw e
+        }
+    }
+
     /**
      * EPUB のバイト列を解釈し、spine 順の章を返す。
      * ブロッキングする処理なのでバックグラウンドで呼ぶこと。
@@ -249,10 +341,16 @@ object EpubReader {
                 .joinToString("") { "%02x".format(it) }
                 .take(24)
 
-        val entries = readTextEntries(bytes)
+        return parseFromIndex(BytesEntryIndex.create(bytes), bookId)
+    }
 
+    /** エントリ索引をもとに OPF を辿り、[Book] を組み立てる。 */
+    private fun parseFromIndex(
+        index: EntryIndex,
+        bookId: String,
+    ): Book {
         val container =
-            entries["META-INF/container.xml"]
+            index.readText("META-INF/container.xml")
                 ?: throw ParseException("META-INF/container.xml not found")
         val rawOpfPath =
             attr(Regex("""<rootfile\b[^>]*>""").find(container)?.value ?: "", "full-path")
@@ -260,7 +358,7 @@ object EpubReader {
         // href 側の解決と対称にする：full-path にも percentDecode と
         // パスの正規化（区切り・"." / ".." の畳み込み）を適用する
         val opfPath = resolvePath("", percentDecode(rawOpfPath.replace('\\', '/')))
-        val opf = entries[opfPath] ?: throw ParseException("OPF not found: $opfPath")
+        val opf = index.readText(opfPath) ?: throw ParseException("OPF not found: $opfPath")
         val opfDir = opfPath.substringBeforeLast('/', "")
 
         val title =
@@ -286,7 +384,7 @@ object EpubReader {
 
         // 暗号化の精査：encryption.xml があっても、暗号化対象が
         // フォントのみなら本文は平文なので開ける（本文が対象なら DRM）
-        entries["META-INF/encryption.xml"]?.let { encryptionXml ->
+        index.readText("META-INF/encryption.xml")?.let { encryptionXml ->
             checkEncryption(encryptionXml, manifest, opfDir)
         }
 
@@ -318,37 +416,56 @@ object EpubReader {
             // 宣言の緩い本（text/html）も章として受理する
             if (mediaType != "application/xhtml+xml" && mediaType != "text/html") return@forEach
             val path = resolvePath(opfDir, percentDecode(href.substringBefore('#')))
-            val chapter = entries[path] ?: return@forEach
+            val chapter = index.readText(path) ?: return@forEach
             chapters.add(chapter)
             chapterPaths.add(path)
         }
         if (chapters.isEmpty()) throw ParseException("no readable chapters in spine")
 
-        // 画像：manifest のパス -> メディアタイプを引き、ZIP 内の画像
-        // エントリを data URI 化する。manifest 未掲載の画像エントリも
-        // 拡張子からメディアタイプを推定して拾う（参照解決はスクリプト側）。
-        val mediaTypeByPath = mutableMapOf<String, String>()
+        // 画像：パスとメディアタイプの一覧だけを作る（バイト列は
+        // 読まない）。manifest の画像項目に加え、manifest 未掲載の
+        // 画像エントリも拡張子からメディアタイプを推定して拾う
+        // （参照解決はスクリプト側）。実在しない・上限を超える画像は
+        // 一覧に入れない（従来どおり、その画像だけが欠落する）。
+        val imageMediaTypes = mutableMapOf<String, String>()
         manifest.values.forEach { (href, mediaType) ->
             if (mediaType.startsWith("image/")) {
-                mediaTypeByPath[resolvePath(opfDir, percentDecode(href.substringBefore('#')))] = mediaType
+                val path = resolvePath(opfDir, percentDecode(href.substringBefore('#')))
+                val size = index.entrySize(path)
+                if (path in index.names && (size == null || size <= MAX_IMAGE_BYTES)) {
+                    imageMediaTypes[path] = mediaType
+                }
             }
         }
-        val images = mutableMapOf<String, String>()
-        readImageEntries(bytes).forEach { (path, data) ->
-            val mediaType = mediaTypeByPath[path] ?: mediaTypeForExtension(path) ?: return@forEach
-            images[path] = "data:$mediaType;base64," + Base64.encodeToString(data, Base64.NO_WRAP)
+        for (name in index.names) {
+            if (name in imageMediaTypes) continue
+            val mediaType = mediaTypeForExtension(name) ?: continue
+            val size = index.entrySize(name)
+            if (size != null && size > MAX_IMAGE_BYTES) continue
+            imageMediaTypes[name] = mediaType
         }
+        val imageSource =
+            object : ImageSource, Closeable {
+                override fun bytes(path: String): ByteArray? {
+                    val data = index.readBytes(path) ?: return null
+                    return if (data.size <= MAX_IMAGE_BYTES) data else null
+                }
+
+                override fun close() {
+                    (index as? Closeable)?.close()
+                }
+            }
 
         // 書籍 CSS（スクリプト側の簡易解釈へ渡す）
         val stylesheets =
             manifest.values
                 .filter { (_, mediaType) -> mediaType == "text/css" }
                 .mapNotNull { (href, _) ->
-                    entries[resolvePath(opfDir, percentDecode(href.substringBefore('#')))]
+                    index.readText(resolvePath(opfDir, percentDecode(href.substringBefore('#'))))
                 }
 
         // 表紙：EPUB 3 は properties の cover-image、EPUB 2 は
-        // <meta name="cover"> が指す manifest 項目。
+        // <meta name="cover"> が指す manifest 項目。パスだけを控える。
         val coverItemId =
             manifest.keys.firstOrNull { id ->
                 manifestProperties[id]?.split(Regex("\\s+"))?.contains("cover-image") == true
@@ -359,19 +476,19 @@ object EpubReader {
         val coverPath =
             (coverItemId?.let { manifest[it] } ?: coverMetaId?.let { manifest[it] })
                 ?.let { (href, _) -> resolvePath(opfDir, percentDecode(href.substringBefore('#'))) }
-        val coverDataUri = coverPath?.let { images[it] }
 
-        val toc = parseToc(manifest, manifestProperties, entries, opfDir, chapterPaths, spineTag)
+        val toc = parseToc(manifest, manifestProperties, index, opfDir, chapterPaths, spineTag)
 
         return Book(
             bookId = bookId,
             title = title,
             chapters = chapters,
             chapterPaths = chapterPaths,
-            images = images,
+            imageMediaTypes = imageMediaTypes,
+            imageSource = imageSource,
             creator = creator,
             toc = toc,
-            coverDataUri = coverDataUri,
+            coverPath = coverPath,
             direction = direction,
             stylesheets = stylesheets,
         )
@@ -387,7 +504,7 @@ object EpubReader {
     private fun parseToc(
         manifest: Map<String, Pair<String, String>>,
         manifestProperties: Map<String, String>,
-        entries: Map<String, String>,
+        index: EntryIndex,
         opfDir: String,
         chapterPaths: List<String>,
         spineTag: String,
@@ -415,7 +532,7 @@ object EpubReader {
         val navHref = navId?.let { manifest[it]?.first }
         if (navHref != null) {
             val navPath = resolvePath(opfDir, percentDecode(navHref.substringBefore('#')))
-            val navText = entries[navPath]
+            val navText = index.readText(navPath)
             if (navText != null) {
                 val navDir = navPath.substringBeforeLast('/', "")
                 val tocPos = navText.indexOf("epub:type=\"toc\"")
@@ -452,7 +569,7 @@ object EpubReader {
         val ncxId = attr(spineTag, "toc") ?: return emptyList()
         val ncxHref = manifest[ncxId]?.first ?: return emptyList()
         val ncxPath = resolvePath(opfDir, percentDecode(ncxHref.substringBefore('#')))
-        val ncxText = entries[ncxPath] ?: return emptyList()
+        val ncxText = index.readText(ncxPath) ?: return emptyList()
         val navMapPos = ncxText.indexOf("<navMap")
         val scope = if (navMapPos >= 0) ncxText.substring(navMapPos) else ncxText
         // navMap の範囲だけを見る（後続の pageList 等を目次に含めない）
@@ -491,52 +608,205 @@ object EpubReader {
         return result
     }
 
-    /** ZIP からテキスト系エントリだけを読み出す（バイナリは読み飛ばす）。 */
-    private fun readTextEntries(bytes: ByteArray): Map<String, String> {
-        val entries = mutableMapOf<String, String>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.replace('\\', '/').removePrefix("./")
-                val isText =
-                    name == "META-INF/container.xml" ||
-                        name == "META-INF/encryption.xml" ||
-                        name.endsWith(".opf", ignoreCase = true) ||
-                        name.endsWith(".css", ignoreCase = true) ||
-                        name.endsWith(".ncx", ignoreCase = true) ||
-                        name.endsWith(".xhtml", ignoreCase = true) ||
-                        name.endsWith(".html", ignoreCase = true) ||
-                        name.endsWith(".htm", ignoreCase = true) ||
-                        name.endsWith(".xml", ignoreCase = true)
-                if (isText && !entry.isDirectory) {
-                    entries[name] = zip.readBytes().toString(Charsets.UTF_8)
-                }
-            }
-        }
-        return entries
+    // ---- ZIP エントリ索引 -------------------------------------------------
+    // 開くときに必要なエントリだけを読むための索引。テキストも画像も
+    // ここから引く。実装は2種類：
+    // - [BytesEntryIndex]：バイト列上の ZIP セントラルディレクトリを
+    //   読む（エントリ本体は引くときにだけ展開する）。セントラル
+    //   ディレクトリが読めない形式（ZIP64 等）では、全エントリを
+    //   読み切るフォールバックにする。
+    // - [FileEntryIndex]：実ファイルを ZipFile で開く（ライブラリ本用）。
+    private interface EntryIndex {
+        /** 正規化済み（'/' 区切り）のエントリ名の一覧。 */
+        val names: Set<String>
+
+        /** エントリのバイト列。無ければ null。 */
+        fun readBytes(name: String): ByteArray?
+
+        /** エントリの展開後サイズ。分からなければ null。 */
+        fun entrySize(name: String): Long?
+
+        fun readText(name: String): String? = readBytes(name)?.let { String(it, Charsets.UTF_8) }
     }
 
-    /**
-     * ZIP から画像エントリだけを読み出す（パス -> バイト列）。
-     * [MAX_IMAGE_BYTES] を超える画像は読み飛ばす（その画像だけが欠落し、
-     * 本文の読み込みは続行できる）。
-     */
-    private fun readImageEntries(bytes: ByteArray): Map<String, ByteArray> {
-        val images = mutableMapOf<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.replace('\\', '/').removePrefix("./")
-                val extension = name.substringAfterLast('.', "").lowercase()
-                if (!entry.isDirectory && extension in IMAGE_EXTENSIONS) {
-                    val data = zip.readBytes()
-                    if (data.size <= MAX_IMAGE_BYTES) {
-                        images[name] = data
+    private class BytesEntryIndex private constructor(
+        private val bytes: ByteArray,
+        private val central: Map<String, CentralEntry>?,
+        private val materialized: Map<String, ByteArray>?,
+    ) : EntryIndex {
+        data class CentralEntry(
+            val method: Int,
+            val compressedSize: Long,
+            val size: Long,
+            val localHeaderOffset: Long,
+        )
+
+        override val names: Set<String>
+            get() = central?.keys ?: materialized?.keys ?: emptySet()
+
+        override fun entrySize(name: String): Long? =
+            central?.get(name)?.size ?: materialized?.get(name)?.size?.toLong()
+
+        override fun readBytes(name: String): ByteArray? {
+            materialized?.let { return it[name] }
+            val entry = central?.get(name) ?: return null
+            return readCentralEntry(entry)
+        }
+
+        /** ローカルヘッダの位置から1エントリだけを展開する。 */
+        private fun readCentralEntry(entry: CentralEntry): ByteArray? =
+            runCatching {
+                val offset = entry.localHeaderOffset.toInt()
+                if (offset < 0 || offset + 30 > bytes.size) return null
+                if (u32(bytes, offset) != 0x04034b50L) return null
+                val dataStart = offset + 30 + u16(bytes, offset + 26) + u16(bytes, offset + 28)
+                val compressedSize = entry.compressedSize.toInt()
+                if (compressedSize < 0 || dataStart + compressedSize > bytes.size) return null
+                when (entry.method) {
+                    // 無圧縮
+                    0 -> bytes.copyOfRange(dataStart, dataStart + compressedSize)
+                    // Deflate（生の deflate ストリーム）
+                    8 -> {
+                        val inflater = Inflater(true)
+                        try {
+                            inflater.setInput(bytes, dataStart, compressedSize)
+                            val out = ByteArrayOutputStream()
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            while (!inflater.finished()) {
+                                val read = inflater.inflate(buffer)
+                                if (read == 0) break
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        } finally {
+                            inflater.end()
+                        }
+                    }
+                    else -> null
+                }
+            }.getOrNull()
+
+        companion object {
+            fun create(bytes: ByteArray): BytesEntryIndex {
+                val central = parseCentralDirectory(bytes)
+                return if (central != null) {
+                    BytesEntryIndex(bytes, central, null)
+                } else {
+                    // セントラルディレクトリが読めない形式（ZIP64 等）は
+                    // 従来どおり全エントリを読み切る
+                    BytesEntryIndex(bytes, null, materialize(bytes))
+                }
+            }
+
+            private fun u16(
+                bytes: ByteArray,
+                offset: Int,
+            ): Int =
+                (bytes[offset].toInt() and 0xFF) or
+                    ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+            private fun u32(
+                bytes: ByteArray,
+                offset: Int,
+            ): Long =
+                (bytes[offset].toLong() and 0xFF) or
+                    ((bytes[offset + 1].toLong() and 0xFF) shl 8) or
+                    ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
+                    ((bytes[offset + 3].toLong() and 0xFF) shl 24)
+
+            /** End Of Central Directory レコードの位置（無ければ null）。 */
+            private fun findEocd(bytes: ByteArray): Int? {
+                if (bytes.size < 22) return null
+                val start = maxOf(0, bytes.size - 22 - 65536)
+                var i = bytes.size - 22
+                while (i >= start) {
+                    if (u32(bytes, i) == 0x06054b50L && i + 22 + u16(bytes, i + 20) == bytes.size) {
+                        return i
+                    }
+                    i--
+                }
+                return null
+            }
+
+            private fun parseCentralDirectory(bytes: ByteArray): Map<String, CentralEntry>? {
+                val eocd = findEocd(bytes) ?: return null
+                val total = u16(bytes, eocd + 10)
+                val cdOffset = u32(bytes, eocd + 16)
+                // ZIP64 の目印がある本はフォールバックへ
+                if (total == 0xFFFF || cdOffset == 0xFFFFFFFFL) return null
+                var pos = cdOffset.toInt()
+                if (pos < 0 || pos >= bytes.size) return null
+                val map = LinkedHashMap<String, CentralEntry>()
+                var count = 0
+                while (count < total && pos + 46 <= bytes.size &&
+                    u32(bytes, pos) == 0x02014b50L
+                ) {
+                    val nameLength = u16(bytes, pos + 28)
+                    if (pos + 46 + nameLength > bytes.size) return null
+                    val name =
+                        String(bytes, pos + 46, nameLength, Charsets.UTF_8)
+                            .replace('\\', '/')
+                            .removePrefix("./")
+                    map[name] =
+                        CentralEntry(
+                            method = u16(bytes, pos + 10),
+                            compressedSize = u32(bytes, pos + 20),
+                            size = u32(bytes, pos + 24),
+                            localHeaderOffset = u32(bytes, pos + 42),
+                        )
+                    pos += 46 + nameLength + u16(bytes, pos + 30) + u16(bytes, pos + 32)
+                    count++
+                }
+                return if (count == total) map else null
+            }
+
+            private fun materialize(bytes: ByteArray): Map<String, ByteArray> {
+                val map = mutableMapOf<String, ByteArray>()
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        if (entry.isDirectory) continue
+                        val name = entry.name.replace('\\', '/').removePrefix("./")
+                        map[name] = zip.readBytes()
+                    }
+                }
+                return map
+            }
+        }
+    }
+
+    private class FileEntryIndex(
+        private val zip: ZipFile,
+    ) : EntryIndex, Closeable {
+        private val byName: Map<String, ZipEntry> =
+            buildMap {
+                val enumeration = zip.entries()
+                while (enumeration.hasMoreElements()) {
+                    val entry = enumeration.nextElement()
+                    if (!entry.isDirectory) {
+                        put(entry.name.replace('\\', '/').removePrefix("./"), entry)
                     }
                 }
             }
+
+        override val names: Set<String> get() = byName.keys
+
+        override fun entrySize(name: String): Long? = byName[name]?.size?.takeIf { it >= 0 }
+
+        override fun readBytes(name: String): ByteArray? {
+            val entry = byName[name] ?: return null
+            // ZipFile はスレッド安全ではないため直列化する
+            // （WebView のリクエストスレッドからも呼ばれる）
+            return synchronized(zip) {
+                runCatching {
+                    zip.getInputStream(entry).use { it.readBytes() }
+                }.getOrNull()
+            }
         }
-        return images
+
+        override fun close() {
+            runCatching { zip.close() }
+        }
     }
 
     private fun mediaTypeForExtension(path: String): String? =

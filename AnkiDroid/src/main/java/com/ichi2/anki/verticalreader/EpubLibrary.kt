@@ -5,7 +5,6 @@ package com.ichi2.anki.verticalreader
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Base64
 import androidx.core.content.edit
 import com.ichi2.anki.common.preferences.sharedPrefs
 import java.io.ByteArrayOutputStream
@@ -128,15 +127,11 @@ object EpubLibrary {
             putLong(KEY_IMPORTED_AT_PREFIX + book.bookId, System.currentTimeMillis())
         }
         // 表紙はサムネイル用にファイルとして取り出しておく
-        // （data URI のまま SharedPreferences には入れない）
-        val coverDataUri = book.coverDataUri
-        if (coverDataUri != null) {
+        // （バイト列のまま SharedPreferences には入れない）
+        val coverBytes = book.coverPath?.let { path -> book.imageSource.bytes(path) }
+        if (coverBytes != null) {
             runCatching {
-                val base64 = coverDataUri.substringAfter(',', "")
-                if (base64.isNotEmpty()) {
-                    coverFileFor(context, book.bookId)
-                        .writeBytes(Base64.decode(base64, Base64.DEFAULT))
-                }
+                coverFileFor(context, book.bookId).writeBytes(coverBytes)
             }
         }
         return LibraryBook(

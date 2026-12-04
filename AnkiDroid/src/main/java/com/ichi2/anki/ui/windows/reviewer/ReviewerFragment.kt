@@ -12,6 +12,8 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -674,7 +676,7 @@ class ReviewerFragment :
         val context = requireContext()
         if (fromDeckList) epubLoadingFromDeckList = true
         // 供給が終わるまで背後のカードを見せない（読み込み中表示で覆う。
-        // 外れるのはスクリプト側から段落総数が通知されたとき）
+        // 外れるのはスクリプト側から最初の画面が出たとき）
         showEpubLoading(loadingTitle)
         val generation = ++epubLoadGeneration
         viewLifecycleOwner.lifecycleScope.launch {
@@ -769,6 +771,12 @@ class ReviewerFragment :
         book: EpubReader.Book,
         fromDeckList: Boolean = false,
     ) {
+        // 前の本のファイル-backed 画像ソースがあれば解放する
+        if (epubBook != null && epubBook !== book) {
+            (epubBook?.imageSource as? java.io.Closeable)?.let { source ->
+                runCatching { source.close() }
+            }
+        }
         epubBook = book
         epubFromDeckList = fromDeckList
         // 新しい本では現在位置の目次項目は未確定（JS の開始通知で入る）
@@ -780,10 +788,9 @@ class ReviewerFragment :
         // 復習UI（回答ボタン）を隠して読書モードにする
         binding.answerArea.isVisible = false
         val startIndex = EpubReader.savedPosition(requireContext(), book.bookId)
-        // スクリプト側へは「CSS → 目次 → 章（+章ファイルのパス）→ 画像
-        // → 開始」の順に渡す（画像参照は章ファイルを起点に解決される。
-        // スクリプト側の __vrEpubAddChapter が新しい本の先頭で画像
-        // マップをリセットする）
+        // スクリプト側へは「CSS → 目次 → 画像パス一覧 → 章（まとめて）
+        // → 開始」の順に渡す（v13：画像バイト列は送らず、表示時に
+        // epubimg: スキームで引く。章はバッチ化して往復を減らす）
         // 書籍 CSS は本ごとに最低1回送る（無ければ空文字。スクリプト側は
         // 最初の呼び出しで前書籍のルールを破棄する）
         if (book.stylesheets.isEmpty()) {
@@ -807,32 +814,80 @@ class ReviewerFragment :
         }
         val quotedToc = JSONObject.quote(tocJson.toString())
         webViewLayout.evaluateJavascript("window.__vrEpubAddToc && window.__vrEpubAddToc($quotedToc)")
+        // 画像はパス一覧だけを渡す
+        val imagesJson = JSONArray()
+        book.imageMediaTypes.keys.forEach { path -> imagesJson.put(path) }
+        val quotedImages = JSONObject.quote(imagesJson.toString())
+        webViewLayout.evaluateJavascript(
+            "window.__vrEpubSetImages && window.__vrEpubSetImages($quotedImages)",
+        )
+        // 章はバッチで渡す（1回の受け渡しが大きくなりすぎないよう分割）
+        var batch = JSONArray()
+        var batchChars = 0
+        fun flushChapters() {
+            if (batch.length() == 0) return
+            val quoted = JSONObject.quote(batch.toString())
+            webViewLayout.evaluateJavascript(
+                "window.__vrEpubAddChapters && window.__vrEpubAddChapters($quoted)",
+            )
+            batch = JSONArray()
+            batchChars = 0
+        }
         book.chapters.forEachIndexed { index, chapter ->
-            val quoted = JSONObject.quote(chapter)
-            val base = JSONObject.quote(book.chapterPaths.getOrElse(index) { "" })
-            webViewLayout.evaluateJavascript(
-                "window.__vrEpubAddChapter && window.__vrEpubAddChapter($quoted, $base)",
+            batch.put(
+                JSONObject()
+                    .put("html", chapter)
+                    .put("base", book.chapterPaths.getOrElse(index) { "" }),
             )
+            batchChars += chapter.length
+            if (batchChars >= EPUB_CHAPTER_BATCH_CHARS) flushChapters()
         }
-        book.images.forEach { (path, dataUri) ->
-            val quotedPath = JSONObject.quote(path)
-            val quotedUri = JSONObject.quote(dataUri)
-            webViewLayout.evaluateJavascript(
-                "window.__vrEpubAddImage && window.__vrEpubAddImage($quotedPath, $quotedUri)",
-            )
-        }
+        flushChapters()
         val payload =
             JSONObject()
                 .put("title", book.title)
                 .put("startIndex", startIndex)
         // 表紙と本ごとの向き指定があれば一緒に渡す。ユーザーがその本に
         // ついて選んだ向き（本ごとの設定）があれば、それも渡す
-        // （優先順位はスクリプト側：ユーザー選択 ＞ 本の指定 ＞ 全体設定）
-        book.coverDataUri?.let { payload.put("cover", it) }
+        // （優先順位はスクリプト側：ユーザー選択 ＞ 本の指定 ＞ 全体設定）。
+        // 章ごとの段落数キャッシュがあれば渡し、開始位置の章だけを
+        // 先に抽出できるようにする（残りは裏で順次抽出される）。
+        book.coverPath?.let { payload.put("coverPath", it) }
         book.direction?.let { payload.put("direction", it) }
         EpubReader.savedDirection(requireContext(), book.bookId)
             ?.let { payload.put("userDirection", it) }
+        EpubReader.chapterCounts(requireContext(), book.bookId)?.let { counts ->
+            if (counts.size == book.chapters.size) {
+                val countsJson = JSONArray()
+                counts.forEach { countsJson.put(it) }
+                payload.put("chapterCounts", countsJson)
+            }
+        }
         webViewLayout.evaluateJavascript("window.__vrEpubStart && window.__vrEpubStart(${payload.toString()})")
+    }
+
+    /**
+     * epubimg: スキームの画像リクエストへ、開いている本から取り出した
+     * バイト列を返す（WebView のワーカースレッドから呼ばれる）。
+     */
+    private fun epubImageResponse(url: Uri): WebResourceResponse {
+        val path = url.path?.removePrefix("/").orEmpty()
+        val book = epubBook
+        val bytes =
+            if (book != null && path.isNotEmpty()) {
+                runCatching { book.imageSource.bytes(path) }.getOrNull()
+            } else {
+                null
+            }
+        if (bytes == null) {
+            return WebResourceResponse("text/plain", "utf-8", null).apply {
+                setStatusCodeAndReasonPhrase(404, "Not Found")
+            }
+        }
+        val mime =
+            book?.imageMediaTypes?.get(path)?.takeIf { it.startsWith("image/") }
+                ?: "image/jpeg"
+        return WebResourceResponse(mime, null, java.io.ByteArrayInputStream(bytes))
     }
 
     /**
@@ -895,10 +950,27 @@ class ReviewerFragment :
                     EpubReader.savePosition(requireContext(), book.bookId, index)
                 }
             }
+            command == "ready" -> {
+                // 最初の画面が出た（読み込み中表示を外す合図。v13 からは
+                // 段落総数の確定を待たずに最初の画面で外れる）
+                hideEpubLoading()
+            }
+            command.startsWith("counts/") -> {
+                // 章ごとの段落数（次回開くときの開始章の特定に使う
+                // キャッシュ。-1 は未判明の章）
+                val counts =
+                    runCatching {
+                        val array = JSONArray(command.removePrefix("counts/"))
+                        List(array.length()) { array.optInt(it, -1) }
+                    }.getOrNull() ?: return
+                epubBook?.let { book ->
+                    EpubReader.saveChapterCounts(requireContext(), book.bookId, counts)
+                }
+            }
             command.startsWith("total/") -> {
                 // 段落総数を控える（トップ画面の一覧で「段落 n / 総数」と出すため）
                 val count = command.removePrefix("total/").toIntOrNull() ?: return
-                // 本の供給が完了したので、読み込み中表示を外す
+                // 安全弁として、読み込み中表示が残っていたらここでも外す
                 hideEpubLoading()
                 epubBook?.let { book ->
                     EpubReader.saveParagraphCount(requireContext(), book.bookId, count)
@@ -966,6 +1038,10 @@ class ReviewerFragment :
         hideEpubTocScreen()
         epubCurrentTocIndex = -1
         if (epubBook == null) return
+        // ファイル-backed の画像ソース（ZipFile）を解放する
+        (epubBook?.imageSource as? java.io.Closeable)?.let { source ->
+            runCatching { source.close() }
+        }
         epubBook = null
         epubFromDeckList = false
         binding.answerArea.isVisible = Prefs.showAnswerButtons
@@ -1296,6 +1372,19 @@ class ReviewerFragment :
         }
         private var hasShownUnsupportedFeatureWarning = false
 
+        // EPUB 画像（epubimg: スキーム）は開いている本からその場で返す。
+        // それ以外は従来どおり親クラス（ViewerResourceHandler）へ委ねる。
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?,
+        ): WebResourceResponse? {
+            val url = request?.url
+            if (url != null && url.scheme == EPUB_IMAGE_SCHEME) {
+                return epubImageResponse(url)
+            }
+            return super.shouldInterceptRequest(view, request)
+        }
+
         /** Resets pinch zoom, leaving the viewport untouched when already at the initial scale. */
         fun resetZoom() {
             val factor = initialScale / scale
@@ -1425,5 +1514,11 @@ class ReviewerFragment :
             context: Context,
             epubBookId: String,
         ): Intent = getIntent(context).apply { putExtra(EXTRA_EPUB_BOOK_ID, epubBookId) }
+
+        /** EPUB 画像の遅延取得に使うカスタムスキーム（shouldInterceptRequest で受ける）。 */
+        const val EPUB_IMAGE_SCHEME = "epubimg"
+
+        /** 章をスクリプト側へ渡すときの、1バッチあたりの文字数の目安。 */
+        const val EPUB_CHAPTER_BATCH_CHARS = 600_000
     }
 }
